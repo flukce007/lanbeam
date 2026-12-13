@@ -1,0 +1,21 @@
+# Build outputs & local runtime configs
+bin/
+*.exe
+*.apk
+lanbeam-config.json
+.lanbeam-*.part
+.lanbeam-*.meta.json
+
+# Android / Gradle local & build artifacts
+android/local.properties
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/.idea/
+*.iml
+
+# OS / Logs
+*.log
+.DS_Store
+Thumbs.db

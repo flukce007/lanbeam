@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>LanBeam</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <!-- ===== DESKTOP APP SHELL (shown when ?app=1 inside native Windows window) ===== -->
+  <div class="desktop-shell hidden" id="desktopShell">
+    <aside class="sidebar">
+      <div class="sb-brand">
+        <div class="logo sm">⚡</div>
+        <div>
+          <div class="sb-title">LanBeam</div>
+          <div class="sb-sub" id="dSub">กำลังเริ่ม...</div>
+        </div>
+      </div>
+
+      <div class="sb-status">
+        <span class="dot live" id="dDot"></span>
+        <span id="dStatusText">พร้อมรับไฟล์ (IPv4)</span>
+      </div>
+
+      <div class="sb-section">
+        <div class="sb-label">โฟลเดอร์ปลายทาง</div>
+        <div class="sb-dest-box">
+          <div class="sb-dest-path" id="dDestPath">...</div>
+          <div class="sb-dest-meta" id="dDestMeta">...</div>
+        </div>
+        <div class="sb-btn-row">
+          <button class="btn primary sm" id="dPickFolderBtn" type="button">📂 เปลี่ยนโฟลเดอร์</button>
+          <button class="btn sm" id="dOpenFolderBtn" type="button">เปิด</button>
+        </div>
+      </div>
+
+      <div class="sb-section">
+        <div class="sb-label-row">
+          <span class="sb-label">พื้นที่ไดรฟ์</span>
+          <button class="link-btn" id="dRefreshDrivesBtn" type="button">รีเฟรช</button>
+        </div>
+        <div class="sb-drives" id="dDrivesList"></div>
+      </div>
+
+      <div class="sb-spacer"></div>
+
+      <div class="sb-qr-box">
+        <img id="dQrImg" src="/api/qr.png" alt="QR" class="sb-qr" />
+        <div class="sb-qr-info">
+          <div class="sb-qr-title">เชื่อมต่อมือถือ</div>
+          <div class="sb-qr-url" id="dLanUrl">http://...</div>
+          <div class="sb-qr-hint">เปิดแอป LanBeam หรือสแกนด้วยกล้อง</div>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main-pane">
+      <div class="pane-header">
+        <div class="tabs">
+          <button class="tab active" id="tabIncoming" type="button">📥 รับไฟล์ &amp; ประวัติ</button>
+          <button class="tab" id="tabOutbox" type="button">📲 ส่งไปมือถือ (<span id="dOutboxCount">0</span>)</button>
+        </div>
+        <div class="pane-actions">
+          <button class="btn primary sm hidden" id="dAddFilesBtn" type="button">+ เลือกไฟล์จาก PC</button>
+          <span class="badge ok">IPv4-Only</span>
+          <span class="badge ok">exFAT-Safe</span>
+        </div>
+      </div>
+
+      <div class="pane-body" id="paneIncoming">
+        <div id="dTransfersList" class="transfer-list">
+          <div class="empty-hero">
+            <div class="empty-ico">📡</div>
+            <div class="empty-title">พร้อมรับไฟล์จากมือถือผ่าน Wi-Fi (IPv4)</div>
+            <div class="empty-desc">เปิดแอป <b>LanBeam</b> หรือกด <b>แชร์ → LanBeam</b> จากแอป Files / Gallery บนมือถือได้เลย</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="pane-body hidden" id="paneOutbox">
+        <div id="dOutboxList" class="transfer-list">
+          <div class="empty-hero">
+            <div class="empty-ico">📲</div>
+            <div class="empty-title">ยังไม่มีไฟล์ในรายการส่งไปมือถือ</div>
+            <div class="empty-desc">กดปุ่ม <b>+ เลือกไฟล์จาก PC</b> ด้านบน แล้วเปิดหน้าเว็บจากมือถือเพื่อดาวน์โหลด</div>
+          </div>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- ===== MOBILE / BROWSER WEB UI (shown on phone browser or normal web tab) ===== -->
+  <div class="app" id="webShell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo">⚡</div>
+        <div>
+          <h1>LanBeam</h1>
+          <p class="subtitle" id="deviceSubtitle">กำลังเชื่อมต่อ...</p>
+        </div>
+      </div>
+      <div class="badges">
+        <span class="badge ok">IPv4-Only</span>
+        <span class="badge ok">exFAT-Safe</span>
+        <span class="badge info">Resumable</span>
+      </div>
+    </header>
+
+    <section class="card upload-card" id="uploadCard">
+      <div class="card-header">
+        <h2>📤 ส่งไฟล์เข้า PC</h2>
+        <span class="pill" id="destSummaryPill">ปลายทาง: ...</span>
+      </div>
+      <label class="dropzone" id="dropzone" for="fileInput">
+        <input type="file" id="fileInput" multiple hidden />
+        <div class="drop-icon">🎬</div>
+        <div class="drop-title">แตะเพื่อเลือกไฟล์ / วิดีโอ (เลือกหลายไฟล์ได้)</div>
+        <div class="drop-hint">แบ่งส่งทีละ 4 MB • หลุดแล้วต่อจุดเดิมอัตโนมัติ • รองรับไฟล์ 30+ GB</div>
+      </label>
+      <div id="clientQueue" class="transfer-list"></div>
+    </section>
+
+    <div class="grid-2">
+      <section class="card" id="qrCard">
+        <div class="card-header">
+          <h2>📱 เชื่อมต่อจากมือถือ</h2>
+          <span class="pill" id="udpBadge">UDP :47891</span>
+        </div>
+        <div class="qr-wrap">
+          <img id="qrImg" src="/api/qr.png" alt="QR Code" class="qr-img" />
+          <div class="qr-info">
+            <div class="label">เปิดในเบราว์เซอร์มือถือ หรือกดแชร์จากแอป LanBeam:</div>
+            <div class="url-box">
+              <code id="lanUrl">http://...</code>
+              <button class="btn sm" id="copyUrlBtn" type="button">คัดลอก</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card" id="destCard">
+        <div class="card-header">
+          <h2>💾 โฟลเดอร์ปลายทางบน PC</h2>
+          <button class="btn sm" id="openExplorerBtn" type="button">เปิดโฟลเดอร์</button>
+        </div>
+        <div class="dest-current">
+          <div class="dest-path" id="destPathText">...</div>
+          <div class="dest-meta" id="destMetaText">...</div>
+        </div>
+        <div class="drives-grid" id="drivesGrid"></div>
+        <div class="dest-actions">
+          <button class="btn primary sm" id="browseDestBtn" type="button">📂 เปลี่ยนโฟลเดอร์...</button>
+          <button class="btn sm" id="refreshDrivesBtn" type="button">รีเฟรชพื้นที่</button>
+        </div>
+      </section>
+    </div>
+
+    <section class="card">
+      <div class="card-header">
+        <h2>📥 สถานะการรับไฟล์บน PC (Real-time)</h2>
+        <span class="pill" id="sseStatus">● Live</span>
+      </div>
+      <div id="serverTransfers" class="transfer-list">
+        <div class="empty">ยังไม่มีรายการรับส่งไฟล์</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-header">
+        <h2>📲 ส่งไฟล์จาก PC → มือถือ</h2>
+        <button class="btn sm" id="addOutboxBtn" type="button">+ เลือกไฟล์บน PC</button>
+      </div>
+      <div id="outboxList" class="transfer-list">
+        <div class="empty">ยังไม่มีไฟล์ในกล่องส่งออก</div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Folder / File Browser Modal (fallback for web browser mode) -->
+  <div class="modal-backdrop hidden" id="browserModal">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="browserTitle">เลือกโฟลเดอร์ปลายทาง</h3>
+        <button class="btn sm" id="closeModalBtn" type="button">✕</button>
+      </div>
+      <div class="modal-path-bar">
+        <button class="btn sm" id="upDirBtn" type="button">⬆ ขึ้น</button>
+        <input type="text" id="manualPathInput" class="path-input" />
+        <button class="btn sm" id="goDirBtn" type="button">ไป</button>
+      </div>
+      <div class="modal-drives" id="modalDrives"></div>
+      <div class="modal-list" id="browserList"></div>
+      <div class="modal-footer">
+        <span class="modal-space" id="modalSpaceInfo"></span>
+        <div>
+          <button class="btn" id="cancelModalBtn" type="button">ยกเลิก</button>
+          <button class="btn primary" id="selectFolderBtn" type="button">ใช้โฟลเดอร์นี้</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

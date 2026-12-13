@@ -1,0 +1,107 @@
+package transfer
+
+import (
+	"bytes"
+	"crypto/rand"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestResumableUploadAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	data := make([]byte, 2*1024*1024+12345) // ~2.01 MiB
+	if _, err := rand.Read(data); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr1 := NewManager(func() string { return dir })
+	initResp, err := mgr1.InitUpload(InitRequest{
+		FileName:     "clip 2026:test.mp4",
+		FileSize:     int64(len(data)),
+		LastModified: 1700000000000,
+		Fingerprint:  "fp-1",
+		Source:       "test",
+	})
+	if err != nil {
+		t.Fatalf("InitUpload: %v", err)
+	}
+	if initResp.Offset != 0 || initResp.Resumed {
+		t.Fatalf("expected fresh upload offset=0, got %+v", initResp)
+	}
+
+	// Send first 1 MiB
+	part1 := data[:1024*1024]
+	got, err := mgr1.WriteChunk(initResp.UploadID, 0, bytes.NewReader(part1), int64(len(part1)))
+	if err != nil || got != int64(len(part1)) {
+		t.Fatalf("WriteChunk part1 failed: got=%d err=%v", got, err)
+	}
+
+	// Simulate server shutdown / Wi-Fi drop mid-transfer
+	mgr1.CloseAll()
+
+	// Start a brand-new manager pointing at same folder and init with same fingerprint -> MUST resume!
+	mgr2 := NewManager(func() string { return dir })
+	resumeResp, err := mgr2.InitUpload(InitRequest{
+		FileName:     "clip 2026:test.mp4",
+		FileSize:     int64(len(data)),
+		LastModified: 1700000000000,
+		Fingerprint:  "fp-1",
+		Source:       "test",
+	})
+	if err != nil {
+		t.Fatalf("Resume InitUpload: %v", err)
+	}
+	if !resumeResp.Resumed || resumeResp.Offset != int64(len(part1)) {
+		t.Fatalf("expected resume at %d, got %+v", len(part1), resumeResp)
+	}
+
+	// Idempotent duplicate chunk retry (sending part1 again should succeed without corrupting)
+	gotDup, err := mgr2.WriteChunk(resumeResp.UploadID, 0, bytes.NewReader(part1), int64(len(part1)))
+	if err != nil || gotDup != int64(len(part1)) {
+		t.Fatalf("duplicate chunk retry failed: got=%d err=%v", gotDup, err)
+	}
+
+	// Send remainder
+	part2 := data[1024*1024:]
+	got2, err := mgr2.WriteChunk(resumeResp.UploadID, resumeResp.Offset, bytes.NewReader(part2), int64(len(part2)))
+	if err != nil || got2 != int64(len(data)) {
+		t.Fatalf("WriteChunk part2 failed: got=%d err=%v", got2, err)
+	}
+
+	view, err := mgr2.CompleteUpload(resumeResp.UploadID)
+	if err != nil {
+		t.Fatalf("CompleteUpload: %v", err)
+	}
+
+	saved, err := os.ReadFile(view.FinalPath)
+	if err != nil {
+		t.Fatalf("ReadFile final: %v", err)
+	}
+	if !bytes.Equal(saved, data) {
+		t.Fatalf("saved file content mismatch")
+	}
+	if filepath.Base(view.FinalPath) != "clip 2026_test.mp4" {
+		t.Fatalf("expected sanitized name, got %s", view.FinalPath)
+	}
+
+	// Ensure duplicate upload does not overwrite existing file
+	init2, err := mgr2.InitUpload(InitRequest{
+		FileName:    "clip 2026:test.mp4",
+		FileSize:    int64(len(data)),
+		Fingerprint: "fp-2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr2.WriteChunk(init2.UploadID, 0, bytes.NewReader(data), int64(len(data))); err != nil {
+		t.Fatal(err)
+	}
+	view2, err := mgr2.CompleteUpload(init2.UploadID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Base(view2.FinalPath) != "clip 2026_test (1).mp4" {
+		t.Fatalf("expected unique duplicate name, got %s", view2.FinalPath)
+	}
+}
