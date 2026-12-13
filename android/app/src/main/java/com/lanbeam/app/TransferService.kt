@@ -21,14 +21,18 @@ import java.io.FileInputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.ArrayDeque
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicBoolean
 
 data class TransferState(
     val active: Boolean = false,
+    val scanning: Boolean = false,
     val totalFiles: Int = 0,
     val currentIndex: Int = 0,
     val completedFiles: Int = 0,
+    val skippedFiles: Int = 0,
+    val failedFiles: Int = 0,
     val currentFileName: String = "",
     val fileBytesSent: Long = 0,
     val fileTotalBytes: Long = 0,
@@ -72,12 +76,22 @@ class TransferService : Service() {
         const val ACTION_START = "com.lanbeam.app.START"
         const val ACTION_CANCEL = "com.lanbeam.app.CANCEL"
         const val EXTRA_URIS = "uris"
+        const val EXTRA_TREE_URI = "tree_uri"
+        const val EXTRA_SKIP_EXISTING = "skip_existing"
         const val EXTRA_HOST = "host"
         const val EXTRA_PORT = "port"
         private const val DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024 // 4 MiB
         private const val IO_BUF_SIZE = 256 * 1024 // 256 KiB
         private const val MAX_RETRIES = 15
     }
+
+    private data class TransferItem(
+        val uri: Uri,
+        val name: String,
+        val size: Long,
+        val lastModified: Long,
+        val subDir: String
+    )
 
     private val cancelled = AtomicBoolean(false)
     private var workerThread: Thread? = null
@@ -97,6 +111,7 @@ class TransferService : Service() {
             TransferStateBus.update(
                 TransferStateBus.current.copy(
                     active = false,
+                    scanning = false,
                     statusText = "ยกเลิกการส่งแล้ว"
                 )
             )
@@ -106,15 +121,21 @@ class TransferService : Service() {
 
         val host = intent?.getStringExtra(EXTRA_HOST) ?: return START_NOT_STICKY
         val port = intent.getIntExtra(EXTRA_PORT, 8765)
+        val skipExisting = intent.getBooleanExtra(EXTRA_SKIP_EXISTING, false)
+
+        @Suppress("DEPRECATION")
+        val treeUri = intent.getParcelableExtra<Uri>(EXTRA_TREE_URI)
         @Suppress("DEPRECATION")
         val uris = intent.getParcelableArrayListExtra<Uri>(EXTRA_URIS)
-        if (uris.isNullOrEmpty()) {
+
+        if (treeUri == null && uris.isNullOrEmpty()) {
             stopSelf()
             return START_NOT_STICKY
         }
 
         cancelled.set(false)
-        val notif = buildNotification("เตรียมส่ง ${uris.size} ไฟล์ไปยัง $host...", 0, 100, true)
+        val startMsg = if (treeUri != null) "กำลังสแกนโฟลเดอร์เพื่อส่งไป $host..." else "เตรียมส่ง ${uris?.size ?: 0} ไฟล์ไปยัง $host..."
+        val notif = buildNotification(startMsg, 0, 100, true)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
@@ -126,7 +147,24 @@ class TransferService : Service() {
         workerThread?.interrupt()
         workerThread = Thread {
             try {
-                runBatchUpload(host, port, uris)
+                val items = if (treeUri != null) {
+                    scanFolderTree(treeUri)
+                } else {
+                    (uris ?: emptyList()).map { resolveSingleUri(it) }
+                }
+                if (cancelled.get()) return@Thread
+                if (items.isEmpty()) {
+                    TransferStateBus.update(
+                        TransferState(
+                            active = false,
+                            statusText = "ไม่พบไฟล์ในโฟลเดอร์ที่เลือก",
+                            errorText = "โฟลเดอร์นี้ไม่มีไฟล์ให้ส่ง"
+                        )
+                    )
+                    updateNotification("ไม่พบไฟล์ในโฟลเดอร์ที่เลือก", 0, 0, false)
+                    return@Thread
+                }
+                runBatchUpload(host, port, items, skipExisting)
             } finally {
                 releaseLocks()
                 stopForeground(STOP_FOREGROUND_DETACH)
@@ -144,7 +182,7 @@ class TransferService : Service() {
         try {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LanBeam:TransferLock").apply {
-                acquire(60 * 60 * 1000L) // up to 1 hour
+                acquire(4 * 60 * 60 * 1000L) // up to 4 hours for huge multi-thousand-file folders
             }
         } catch (_: Exception) {}
         try {
@@ -163,9 +201,7 @@ class TransferService : Service() {
         wifiLock = null
     }
 
-    private data class FileMeta(val name: String, val size: Long, val lastModified: Long)
-
-    private fun resolveMeta(uri: Uri): FileMeta {
+    private fun resolveSingleUri(uri: Uri): TransferItem {
         var name = "file_${System.currentTimeMillis()}"
         var size = -1L
         var lastMod = 0L
@@ -197,115 +233,240 @@ class TransferService : Service() {
                 }
             } catch (_: Exception) {}
         }
-        return FileMeta(name, size.coerceAtLeast(0L), lastMod)
+        return TransferItem(uri, name, size.coerceAtLeast(0L), lastMod, "")
     }
 
-    private fun runBatchUpload(host: String, port: Int, uris: List<Uri>) {
+    private fun scanFolderTree(treeUri: Uri): List<TransferItem> {
+        val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+        var rootName = rootDocId.substringAfterLast('/').substringAfterLast(':').ifBlank { "Folder" }
+        try {
+            val rootDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
+            contentResolver.query(
+                rootDocUri,
+                arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+                null, null, null
+            )?.use { c ->
+                if (c.moveToFirst() && !c.isNull(0)) {
+                    val n = c.getString(0)
+                    if (!n.isNullOrBlank()) rootName = n
+                }
+            }
+        } catch (_: Exception) {}
+
+        val out = ArrayList<TransferItem>(256)
+        val queue = ArrayDeque<Pair<String, String>>()
+        queue.add(rootDocId to rootName)
+
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED
+        )
+
+        var lastUpdate = 0L
+        TransferStateBus.update(
+            TransferState(
+                active = true,
+                scanning = true,
+                statusText = "กำลังสแกนโฟลเดอร์ \"$rootName\"..."
+            )
+        )
+
+        while (queue.isNotEmpty() && !cancelled.get()) {
+            val (dirDocId, relDir) = queue.removeFirst()
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, dirDocId)
+            try {
+                contentResolver.query(childrenUri, projection, null, null, null)?.use { c ->
+                    val idIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                    val nameIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    val mimeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                    val sizeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                    val modIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+
+                    while (c.moveToNext() && !cancelled.get()) {
+                        if (idIdx < 0 || c.isNull(idIdx)) continue
+                        val childId = c.getString(idIdx)
+                        val name = if (nameIdx >= 0 && !c.isNull(nameIdx)) c.getString(nameIdx) else "unnamed"
+                        val mime = if (mimeIdx >= 0 && !c.isNull(mimeIdx)) c.getString(mimeIdx) else ""
+                        if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                            queue.add(childId to "$relDir/$name")
+                        } else {
+                            val size = if (sizeIdx >= 0 && !c.isNull(sizeIdx)) c.getLong(sizeIdx).coerceAtLeast(0L) else 0L
+                            val lastMod = if (modIdx >= 0 && !c.isNull(modIdx)) c.getLong(modIdx) else 0L
+                            val fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                            out.add(TransferItem(fileUri, name, size, lastMod, relDir))
+
+                            val now = System.currentTimeMillis()
+                            if (now - lastUpdate > 200) {
+                                lastUpdate = now
+                                TransferStateBus.update(
+                                    TransferState(
+                                        active = true,
+                                        scanning = true,
+                                        totalFiles = out.size,
+                                        statusText = "กำลังสแกนโฟลเดอร์ \"$rootName\"... พบ ${out.size} ไฟล์"
+                                    )
+                                )
+                                updateNotification("กำลังสแกนโฟลเดอร์... พบ ${out.size} ไฟล์", 0, 100, true)
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Error scanning $relDir: ${e.message}")
+            }
+        }
+        Log.i(TAG, "Scanned folder '$rootName': ${out.size} files")
+        return out
+    }
+
+    private fun runBatchUpload(host: String, port: Int, items: List<TransferItem>, skipExisting: Boolean) {
         val baseUrl = "http://$host:$port"
         var completed = 0
+        var skipped = 0
+        var failed = 0
+        var lastNotifTime = 0L
 
-        for ((idx, uri) in uris.withIndex()) {
+        for ((idx, item) in items.withIndex()) {
             if (cancelled.get()) return
-            val meta = resolveMeta(uri)
             val fileNum = idx + 1
-            Log.i(TAG, "Starting [$fileNum/${uris.size}] ${meta.name} (${meta.size} bytes) -> $baseUrl")
-
-            TransferStateBus.update(
-                TransferState(
-                    active = true,
-                    totalFiles = uris.size,
-                    currentIndex = fileNum,
-                    completedFiles = completed,
-                    currentFileName = meta.name,
-                    fileBytesSent = 0,
-                    fileTotalBytes = meta.size,
-                    statusText = "กำลังเตรียมไฟล์ $fileNum/${uris.size}: ${meta.name}"
-                )
-            )
-            updateNotification("กำลังส่ง ($fileNum/${uris.size}) ${meta.name}", 0, 100, false)
+            val displayName = if (item.subDir.isNotBlank()) "${item.subDir}/${item.name}" else item.name
 
             try {
-                uploadOneFile(baseUrl, uri, meta, fileNum, uris.size, completed)
+                val wasSkipped = uploadOneFile(baseUrl, item, fileNum, items.size, completed, skipped, failed, skipExisting)
                 completed++
+                if (wasSkipped) {
+                    skipped++
+                    val now = System.currentTimeMillis()
+                    if (now - lastNotifTime > 250 || fileNum == items.size) {
+                        lastNotifTime = now
+                        val overallPct = ((fileNum * 100L) / items.size).toInt().coerceIn(0, 100)
+                        TransferStateBus.update(
+                            TransferState(
+                                active = true,
+                                totalFiles = items.size,
+                                currentIndex = fileNum,
+                                completedFiles = completed,
+                                skippedFiles = skipped,
+                                failedFiles = failed,
+                                currentFileName = displayName,
+                                fileBytesSent = item.size,
+                                fileTotalBytes = item.size,
+                                statusText = "กำลังส่ง ($fileNum/${items.size}) • ข้ามไฟล์ที่มีแล้ว $skipped ไฟล์"
+                            )
+                        )
+                        updateNotification("($fileNum/${items.size}) ข้ามไฟล์ซ้ำ $skipped • ${item.name}", overallPct, 100, false)
+                    }
+                }
             } catch (e: InsufficientStorageException) {
                 val msg = "พื้นที่ไดรฟ์ปลายทางบน PC ไม่พอ! (เหลือ ${formatBytes(e.freeBytes)})"
                 Log.w(TAG, msg)
                 TransferStateBus.update(
                     TransferState(
                         active = false,
-                        totalFiles = uris.size,
+                        totalFiles = items.size,
                         currentIndex = fileNum,
                         completedFiles = completed,
-                        currentFileName = meta.name,
-                        fileTotalBytes = meta.size,
-                        statusText = "ส่งไม่สำเร็จ",
+                        skippedFiles = skipped,
+                        failedFiles = failed,
+                        currentFileName = displayName,
+                        fileTotalBytes = item.size,
+                        statusText = "หยุดชั่วคราว (เสร็จแล้ว $completed/${items.size} ไฟล์)",
                         errorText = msg
                     )
                 )
                 updateNotification("พื้นที่บน PC ไม่พอ (${formatBytes(e.freeBytes)})", 0, 0, false)
                 return
+            } catch (e: FileReadException) {
+                // Single unreadable file inside a 1,000+ file folder: log and continue remaining files!
+                failed++
+                Log.w(TAG, "Skipping unreadable file $displayName: ${e.message}")
             } catch (e: Exception) {
                 if (cancelled.get()) return
                 val msg = e.message ?: e.javaClass.simpleName
-                Log.w(TAG, "Upload failed for ${meta.name}: $msg")
+                Log.w(TAG, "Upload failed for $displayName: $msg")
                 TransferStateBus.update(
                     TransferState(
                         active = false,
-                        totalFiles = uris.size,
+                        totalFiles = items.size,
                         currentIndex = fileNum,
                         completedFiles = completed,
-                        currentFileName = meta.name,
-                        fileTotalBytes = meta.size,
-                        statusText = "หยุดกลางทาง (ส่งไฟล์เดิมซ้ำเพื่อต่อจากจุดเดิมได้)",
+                        skippedFiles = skipped,
+                        failedFiles = failed,
+                        currentFileName = displayName,
+                        fileTotalBytes = item.size,
+                        statusText = "หยุดกลางทาง ($completed/${items.size} ไฟล์) — กดส่งใหม่เพื่อต่อจากจุดเดิมได้ทันที",
                         errorText = msg
                     )
                 )
-                updateNotification("ส่งไม่สำเร็จ: ${meta.name} — แตะเพื่อลองต่อจุดเดิม", 0, 0, false)
+                updateNotification("หยุดที่ไฟล์ $fileNum/${items.size} — แตะเพื่อส่งต่อ", 0, 0, false)
                 return
             }
         }
 
+        val summary = buildString {
+            append("ส่งเสร็จสมบูรณ์ ${completed - skipped}/${items.size} ไฟล์")
+            if (skipped > 0) append(" (ข้ามที่มีแล้ว $skipped)")
+            if (failed > 0) append(" (อ่านไม่ได้ $failed)")
+        }
         TransferStateBus.update(
             TransferState(
                 active = false,
-                totalFiles = uris.size,
-                currentIndex = uris.size,
+                totalFiles = items.size,
+                currentIndex = items.size,
                 completedFiles = completed,
-                statusText = "ส่งเสร็จสมบูรณ์ครบทั้ง $completed ไฟล์!",
+                skippedFiles = skipped,
+                failedFiles = failed,
+                statusText = summary,
                 doneAll = true
             )
         )
-        updateNotification("ส่งเสร็จครบ $completed ไฟล์แล้ว ✓", 100, 100, false)
+        updateNotification("$summary ✓", 100, 100, false)
     }
 
     private class InsufficientStorageException(val freeBytes: Long) : IOException("Insufficient storage")
+    private class FileReadException(msg: String) : IOException(msg)
 
+    // Returns true if skipped (already existed on PC with same size)
     private fun uploadOneFile(
         baseUrl: String,
-        uri: Uri,
-        meta: FileMeta,
+        item: TransferItem,
         fileNum: Int,
         totalFiles: Int,
-        completedSoFar: Int
-    ) {
-        val fingerprint = "${meta.name}|${meta.size}|${meta.lastModified}"
+        completedSoFar: Int,
+        skippedSoFar: Int,
+        failedSoFar: Int,
+        skipExisting: Boolean
+    ): Boolean {
+        val displayName = if (item.subDir.isNotBlank()) "${item.subDir}/${item.name}" else item.name
+        val fingerprint = "${item.subDir}|${item.name}|${item.size}|${item.lastModified}"
         val initJson = JSONObject().apply {
-            put("fileName", meta.name)
-            put("fileSize", meta.size)
-            put("lastModified", meta.lastModified)
+            put("fileName", item.name)
+            put("fileSize", item.size)
+            put("lastModified", item.lastModified)
             put("fingerprint", fingerprint)
+            put("subDir", item.subDir)
+            put("skipExisting", skipExisting)
             put("source", "${Build.MANUFACTURER} ${Build.MODEL}")
         }
 
-        // 1. Init (or auto-resume if partial exists on PC!)
-        val initResp = postJson("$baseUrl/api/uploads/init", initJson.toString())
+        // 1. Init (or auto-skip / auto-resume!)
+        val initResp = postJsonWithRetry("$baseUrl/api/uploads/init", initJson.toString())
+        if (initResp.optBoolean("skipped", false)) {
+            return true
+        }
         val uploadId = initResp.getString("uploadId")
         var offset = initResp.optLong("offset", 0L)
         val chunkSize = initResp.optInt("chunkSize", DEFAULT_CHUNK_SIZE).coerceAtLeast(1024 * 1024)
         val resumed = initResp.optBoolean("resumed", false)
 
-        val pfd = contentResolver.openFileDescriptor(uri, "r")
-            ?: throw IOException("เปิดอ่านไฟล์ไม่ได้: ${meta.name}")
+        val pfd = try {
+            contentResolver.openFileDescriptor(item.uri, "r")
+        } catch (e: Exception) {
+            throw FileReadException("เปิดอ่านไฟล์ไม่ได้: ${item.name} (${e.message})")
+        } ?: throw FileReadException("เปิดอ่านไฟล์ไม่ได้: ${item.name}")
 
         val buf = ByteArray(IO_BUF_SIZE)
         pfd.use { descriptor ->
@@ -314,10 +475,10 @@ class TransferService : Service() {
                 var retries = 0
                 var lastNotifTime = 0L
 
-                while (offset < meta.size) {
-                    if (cancelled.get()) return
+                while (offset < item.size) {
+                    if (cancelled.get()) return false
 
-                    val toSend = minOf(chunkSize.toLong(), meta.size - offset).toInt()
+                    val toSend = minOf(chunkSize.toLong(), item.size - offset).toInt()
                     val t0 = System.nanoTime()
 
                     try {
@@ -338,7 +499,7 @@ class TransferService : Service() {
                                 while (remaining > 0) {
                                     if (cancelled.get()) {
                                         conn.disconnect()
-                                        return
+                                        return false
                                     }
                                     val want = minOf(buf.size, remaining)
                                     val n = fis.read(buf, 0, want)
@@ -369,36 +530,40 @@ class TransferService : Service() {
                             offset = newOffset
                             retries = 0
 
-                            val pct = if (meta.size > 0) ((offset * 100L) / meta.size).toInt().coerceIn(0, 100) else 100
+                            val filePct = if (item.size > 0) ((offset * 100L) / item.size).toInt().coerceIn(0, 100) else 100
+                            val skipNote = if (skippedSoFar > 0) " • ข้าม $skippedSoFar" else ""
                             TransferStateBus.update(
                                 TransferState(
                                     active = true,
                                     totalFiles = totalFiles,
                                     currentIndex = fileNum,
                                     completedFiles = completedSoFar,
-                                    currentFileName = meta.name,
+                                    skippedFiles = skippedSoFar,
+                                    failedFiles = failedSoFar,
+                                    currentFileName = displayName,
                                     fileBytesSent = offset,
-                                    fileTotalBytes = meta.size,
+                                    fileTotalBytes = item.size,
                                     speedBps = speedBps,
                                     resumed = resumed,
                                     retries = 0,
-                                    statusText = "กำลังส่ง ($fileNum/$totalFiles) $pct% • ${formatSpeed(speedBps)}"
+                                    statusText = "ไฟล์ $fileNum/$totalFiles$skipNote • $filePct% • ${formatSpeed(speedBps)}"
                                 )
                             )
 
                             val now = System.currentTimeMillis()
-                            if (now - lastNotifTime > 400 || offset >= meta.size) {
+                            if (now - lastNotifTime > 400 || offset >= item.size) {
                                 lastNotifTime = now
+                                val overallPct = (((fileNum - 1) * 100L + filePct) / totalFiles).toInt().coerceIn(0, 100)
                                 updateNotification(
-                                    "($fileNum/$totalFiles) ${meta.name} • $pct% • ${formatSpeed(speedBps)}",
-                                    pct, 100, false
+                                    "($fileNum/$totalFiles) ${item.name} • $filePct% • ${formatSpeed(speedBps)}",
+                                    overallPct, 100, false
                                 )
                             }
                         } finally {
                             conn.disconnect()
                         }
                     } catch (e: Exception) {
-                        if (cancelled.get()) return
+                        if (cancelled.get()) return false
                         retries++
                         Log.w(TAG, "Chunk retry #$retries at offset $offset: ${e.message}")
                         if (retries > MAX_RETRIES) {
@@ -413,9 +578,8 @@ class TransferService : Service() {
                         try {
                             Thread.sleep(minOf(5000L, retries * 1000L))
                         } catch (_: InterruptedException) {
-                            return
+                            return false
                         }
-                        // Query exact receivedBytes on server before resuming
                         queryServerOffset(baseUrl, uploadId)?.let { srvOff ->
                             offset = srvOff
                         }
@@ -425,7 +589,26 @@ class TransferService : Service() {
         }
 
         // 3. Complete (renames .part -> final filename on PC, 100% exFAT safe!)
-        postJson("$baseUrl/api/uploads/$uploadId/complete", "{}")
+        postJsonWithRetry("$baseUrl/api/uploads/$uploadId/complete", "{}")
+        return false
+    }
+
+    private fun postJsonWithRetry(urlStr: String, jsonBody: String): JSONObject {
+        var lastErr: Exception? = null
+        for (attempt in 1..6) {
+            if (cancelled.get()) throw IOException("Cancelled")
+            try {
+                return postJson(urlStr, jsonBody)
+            } catch (e: InsufficientStorageException) {
+                throw e
+            } catch (e: Exception) {
+                lastErr = e
+                if (attempt < 6) {
+                    try { Thread.sleep(attempt * 1000L) } catch (_: InterruptedException) { throw e }
+                }
+            }
+        }
+        throw lastErr ?: IOException("Request failed")
     }
 
     private fun postJson(urlStr: String, jsonBody: String): JSONObject {

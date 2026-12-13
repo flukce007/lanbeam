@@ -11,31 +11,39 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
+import android.view.WindowInsets
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
+import java.util.ArrayDeque
 
 class MainActivity : Activity() {
     companion object {
         private const val REQ_PICK_FILES = 101
         private const val REQ_NOTIF_PERM = 102
+        private const val REQ_PICK_FOLDER = 103
         private const val PREFS_NAME = "lanbeam_prefs"
         private const val KEY_LAST_IP = "last_ip"
         private const val KEY_LAST_PORT = "last_port"
     }
 
     private val selectedUris = ArrayList<Uri>()
+    private var selectedTreeUri: Uri? = null
     private var selectedPeer: PeerPC? = null
+    private var previewScanThread: Thread? = null
 
     private lateinit var filesSummaryTv: TextView
+    private lateinit var skipExistingCb: CheckBox
     private lateinit var peerStatusTv: TextView
     private lateinit var peerDestTv: TextView
     private lateinit var ipInput: EditText
@@ -133,6 +141,13 @@ class MainActivity : Activity() {
         }
         scroll.addView(root)
 
+        // Respect Android 15/16 edge-to-edge system bars so header never collides with status bar
+        scroll.setOnApplyWindowInsetsListener { _, insets ->
+            val sys = insets.getInsets(WindowInsets.Type.systemBars())
+            root.setPadding(dp(16), sys.top + dp(14), dp(16), sys.bottom + dp(28))
+            insets
+        }
+
         // Header
         root.addView(TextView(this).apply {
             text = "⚡ LanBeam"
@@ -141,7 +156,7 @@ class MainActivity : Activity() {
             typeface = Typeface.DEFAULT_BOLD
         })
         root.addView(TextView(this).apply {
-            text = "IPv4-Only • Resumable 4MB Chunk • exFAT-Safe"
+            text = "IPv4-Only • Resumable 4MB Chunk • Folder 1,000+ Files"
             setTextColor(Color.parseColor("#86EFAC"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setPadding(0, dp(2), 0, dp(16))
@@ -226,23 +241,32 @@ class MainActivity : Activity() {
         pcCard.addView(pcBtnRow)
         root.addView(pcCard)
 
-        // Card 2: Selected Files & Action
+        // Card 2: Selected Files / Folder & Action
         val fileCard = makeCard()
         fileCard.addView(TextView(this).apply {
-            text = "📁 ไฟล์ที่จะส่ง"
+            text = "📁 ไฟล์ / โฟลเดอร์ที่จะส่ง"
             setTextColor(Color.parseColor("#E8EEFC"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             typeface = Typeface.DEFAULT_BOLD
         })
         filesSummaryTv = TextView(this).apply {
-            text = "ยังไม่ได้เลือกไฟล์ — แตะปุ่มด้านล่าง หรือกด Share จากแอป Files/Gallery"
+            text = "เลือกได้ทั้งแบบทีละหลายไฟล์ หรือเลือกทั้งโฟลเดอร์ (รองรับเกิน 1,000+ ไฟล์)"
             setTextColor(Color.parseColor("#93A4C9"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setPadding(0, dp(8), 0, dp(12))
         }
         fileCard.addView(filesSummaryTv)
 
-        val pickBtn = makeButton("➕ เลือกไฟล์ / วิดีโอ (เลือกหลายไฟล์ได้)", "#1E293B").apply {
+        val pickFolderBtn = makeButton("📂 เลือกทั้งโฟลเดอร์ (ส่งทุกไฟล์ข้างใน)", "#0F766E").apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+            setOnClickListener { openFolderPicker() }
+        }
+        fileCard.addView(pickFolderBtn)
+
+        val pickBtn = makeButton("➕ เลือกไฟล์ / วิดีโอ (หลายไฟล์)", "#1E293B").apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -250,6 +274,15 @@ class MainActivity : Activity() {
             setOnClickListener { openFilePicker() }
         }
         fileCard.addView(pickBtn)
+
+        skipExistingCb = CheckBox(this).apply {
+            text = "ข้ามไฟล์ที่มีอยู่แล้วบน PC (ชื่อและขนาดเท่าเดิม)"
+            isChecked = true
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setPadding(dp(4), 0, 0, dp(10))
+        }
+        fileCard.addView(skipExistingCb)
 
         sendBtn = makeButton("⚡ ส่งเข้า PC ทันที", "#2563EB").apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -376,6 +409,7 @@ class MainActivity : Activity() {
             }
         }
         if (incoming.isNotEmpty()) {
+            selectedTreeUri = null
             selectedUris.clear()
             selectedUris.addAll(incoming)
             updateFilesSummary()
@@ -392,10 +426,21 @@ class MainActivity : Activity() {
         startActivityForResult(i, REQ_PICK_FILES)
     }
 
+    private fun openFolderPicker() {
+        val i = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+        }
+        @Suppress("DEPRECATION")
+        startActivityForResult(i, REQ_PICK_FOLDER)
+    }
+
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == REQ_PICK_FILES && resultCode == RESULT_OK && data != null) {
+        if (resultCode != RESULT_OK || data == null) return
+
+        if (requestCode == REQ_PICK_FILES) {
+            selectedTreeUri = null
             selectedUris.clear()
             val clip = data.clipData
             if (clip != null) {
@@ -406,7 +451,83 @@ class MainActivity : Activity() {
                 data.data?.let { selectedUris.add(it) }
             }
             updateFilesSummary()
+        } else if (requestCode == REQ_PICK_FOLDER) {
+            val tree = data.data ?: return
+            try {
+                contentResolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (_: Exception) {}
+            selectedUris.clear()
+            selectedTreeUri = tree
+            previewSelectedFolder(tree)
         }
+    }
+
+    private fun previewSelectedFolder(treeUri: Uri) {
+        val docId = DocumentsContract.getTreeDocumentId(treeUri)
+        val folderName = docId.substringAfterLast('/').substringAfterLast(':').ifBlank { "Folder" }
+        filesSummaryTv.text = "📂 โฟลเดอร์: $folderName\nกำลังนับจำนวนไฟล์และขนาดรวม..."
+        filesSummaryTv.setTextColor(Color.parseColor("#93C5FD"))
+
+        previewScanThread?.interrupt()
+        previewScanThread = Thread {
+            var count = 0
+            var totalBytes = 0L
+            var subFolders = 0
+            val queue = ArrayDeque<String>()
+            queue.add(docId)
+            val proj = arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_SIZE
+            )
+            var lastUi = 0L
+            while (queue.isNotEmpty() && !Thread.currentThread().isInterrupted) {
+                val cur = queue.removeFirst()
+                val childUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, cur)
+                try {
+                    contentResolver.query(childUri, proj, null, null, null)?.use { c ->
+                        while (c.moveToNext() && !Thread.currentThread().isInterrupted) {
+                            val cid = c.getString(0) ?: continue
+                            val mime = if (!c.isNull(1)) c.getString(1) else ""
+                            if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                                subFolders++
+                                queue.add(cid)
+                            } else {
+                                count++
+                                if (!c.isNull(2)) totalBytes += c.getLong(2).coerceAtLeast(0L)
+                                val now = System.currentTimeMillis()
+                                if (now - lastUi > 250) {
+                                    lastUi = now
+                                    val cSnap = count
+                                    val bSnap = totalBytes
+                                    runOnUiThread {
+                                        if (selectedTreeUri == treeUri) {
+                                            filesSummaryTv.text = "📂 โฟลเดอร์: $folderName\nกำลังสแกน... พบแล้ว $cSnap ไฟล์ (${formatSize(bSnap)})"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+            if (!Thread.currentThread().isInterrupted) {
+                runOnUiThread {
+                    if (selectedTreeUri == treeUri) {
+                        val subTxt = if (subFolders > 0) " (รวม $subFolders โฟลเดอร์ย่อย)" else ""
+                        filesSummaryTv.text = "📂 โฟลเดอร์: $folderName$subTxt\nพบทั้งหมด $count ไฟล์ • รวม ${formatSize(totalBytes)}"
+                        filesSummaryTv.setTextColor(Color.parseColor("#E8EEFC"))
+                    }
+                }
+            }
+        }.apply { start() }
+    }
+
+    private fun formatSize(totalSize: Long): String {
+        return if (totalSize >= 1024L * 1024 * 1024)
+            String.format("%.2f GB", totalSize / (1024.0 * 1024.0 * 1024.0))
+        else
+            String.format("%.1f MB", totalSize / (1024.0 * 1024.0))
     }
 
     private fun updateFilesSummary() {
@@ -428,14 +549,9 @@ class MainActivity : Activity() {
                 }
             } catch (_: Exception) {}
         }
-        val sizeStr = if (totalSize >= 1024L * 1024 * 1024)
-            String.format("%.2f GB", totalSize / (1024.0 * 1024.0 * 1024.0))
-        else
-            String.format("%.1f MB", totalSize / (1024.0 * 1024.0))
-
         val preview = names.take(3).joinToString("\n• ", prefix = "• ") +
             if (names.size > 3) "\n...และอีก ${names.size - 3} ไฟล์" else ""
-        filesSummaryTv.text = "เลือกไว้ ${selectedUris.size} ไฟล์ (รวม $sizeStr)\n$preview"
+        filesSummaryTv.text = "เลือกไว้ ${selectedUris.size} ไฟล์ (รวม ${formatSize(totalSize)})\n$preview"
         filesSummaryTv.setTextColor(Color.parseColor("#E8EEFC"))
     }
 
@@ -447,8 +563,9 @@ class MainActivity : Activity() {
             errorTv.visibility = View.VISIBLE
             return
         }
-        if (selectedUris.isEmpty()) {
-            errorTv.text = "กรุณาเลือกไฟล์ก่อนส่งครับ"
+        val tree = selectedTreeUri
+        if (tree == null && selectedUris.isEmpty()) {
+            errorTv.text = "กรุณาเลือกโฟลเดอร์หรือไฟล์ก่อนส่งครับ"
             errorTv.visibility = View.VISIBLE
             return
         }
@@ -459,30 +576,45 @@ class MainActivity : Activity() {
             action = TransferService.ACTION_START
             putExtra(TransferService.EXTRA_HOST, ip)
             putExtra(TransferService.EXTRA_PORT, port)
-            putParcelableArrayListExtra(TransferService.EXTRA_URIS, ArrayList(selectedUris))
+            putExtra(TransferService.EXTRA_SKIP_EXISTING, skipExistingCb.isChecked)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            // Attach ClipData so Android grants URI read permissions to our ForegroundService
-            val clip = android.content.ClipData.newRawUri("files", selectedUris[0])
-            for (i in 1 until selectedUris.size) {
-                clip.addItem(android.content.ClipData.Item(selectedUris[i]))
+            if (tree != null) {
+                putExtra(TransferService.EXTRA_TREE_URI, tree)
+                clipData = android.content.ClipData.newRawUri("folder", tree)
+            } else {
+                putParcelableArrayListExtra(TransferService.EXTRA_URIS, ArrayList(selectedUris))
+                val clip = android.content.ClipData.newRawUri("files", selectedUris[0])
+                for (i in 1 until selectedUris.size) {
+                    clip.addItem(android.content.ClipData.Item(selectedUris[i]))
+                }
+                clipData = clip
             }
-            clipData = clip
         }
         startForegroundService(svcIntent)
     }
 
     private fun renderTransferState(st: TransferState) {
-        val pct = if (st.fileTotalBytes > 0) ((st.fileBytesSent * 100L) / st.fileTotalBytes).toInt().coerceIn(0, 100)
-        else if (st.doneAll) 100 else 0
+        val pct = if (st.scanning) {
+            0
+        } else if (st.totalFiles > 1 && st.active) {
+            val curFilePct = if (st.fileTotalBytes > 0) ((st.fileBytesSent * 100L) / st.fileTotalBytes) else 0L
+            (((st.currentIndex - 1).coerceAtLeast(0) * 100L + curFilePct) / st.totalFiles).toInt().coerceIn(0, 100)
+        } else if (st.fileTotalBytes > 0) {
+            ((st.fileBytesSent * 100L) / st.fileTotalBytes).toInt().coerceIn(0, 100)
+        } else if (st.doneAll) {
+            100
+        } else {
+            0
+        }
 
+        progressBar.isIndeterminate = st.scanning
         progressBar.progress = pct
         val resumeTag = if (st.resumed) " [Resumed]" else ""
-        progressTitleTv.text = if (st.active) {
-            "กำลังส่ง ${st.currentIndex}/${st.totalFiles}: ${st.currentFileName}$resumeTag"
-        } else if (st.doneAll) {
-            "✓ ส่งเสร็จสมบูรณ์"
-        } else {
-            "สถานะการส่ง"
+        progressTitleTv.text = when {
+            st.scanning -> "กำลังสแกนโฟลเดอร์..."
+            st.active -> "กำลังส่ง ${st.currentIndex}/${st.totalFiles}: ${st.currentFileName}$resumeTag"
+            st.doneAll -> "✓ ส่งเสร็จสมบูรณ์"
+            else -> "สถานะการส่ง"
         }
         progressDetailTv.text = st.statusText
         progressDetailTv.setTextColor(

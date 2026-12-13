@@ -114,10 +114,15 @@
       </div>
       <label class="dropzone" id="dropzone" for="fileInput">
         <input type="file" id="fileInput" multiple hidden />
+        <input type="file" id="folderInput" webkitdirectory directory multiple hidden />
         <div class="drop-icon">🎬</div>
         <div class="drop-title">แตะเพื่อเลือกไฟล์ / วิดีโอ (เลือกหลายไฟล์ได้)</div>
         <div class="drop-hint">แบ่งส่งทีละ 4 MB • หลุดแล้วต่อจุดเดิมอัตโนมัติ • รองรับไฟล์ 30+ GB</div>
       </label>
+      <div class="dest-actions" style="margin-top:10px">
+        <button class="btn primary sm" id="pickFolderUploadBtn" type="button">📂 เลือกทั้งโฟลเดอร์ (ส่งทุกไฟล์ข้างใน)</button>
+      </div>
+      <div id="clientBatchSummary" class="hint" style="margin-top:8px"></div>
       <div id="clientQueue" class="transfer-list"></div>
     </section>
 

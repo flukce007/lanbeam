@@ -287,12 +287,18 @@
     try { if (wakeLock) { wakeLock.release(); wakeLock = null; } } catch {}
   }
 
-  function enqueueFiles(fileList) {
+  function enqueueFiles(fileList, fromFolder = false) {
     for (const file of fileList) {
+      let subDir = '';
+      if (file.webkitRelativePath) {
+        const parts = file.webkitRelativePath.split('/');
+        if (parts.length > 1) subDir = parts.slice(0, -1).join('/');
+      }
       uploadQueue.push({
         localId: Math.random().toString(36).slice(2, 10),
-        file, uploadId: null, offset: 0, status: 'queued',
-        resumed: false, retries: 0, speedBps: 0, error: '', abortCtrl: null,
+        file, subDir, skipExisting: fromFolder || !!subDir,
+        uploadId: null, offset: 0, status: 'queued',
+        resumed: false, skipped: false, retries: 0, speedBps: 0, error: '', abortCtrl: null,
       });
     }
     renderClientQueue();
@@ -301,13 +307,31 @@
 
   function renderClientQueue() {
     const el = $('clientQueue');
-    if (!el || !uploadQueue.length) { if (el) el.innerHTML = ''; return; }
-    el.innerHTML = uploadQueue.map((j) => {
+    const sumEl = $('clientBatchSummary');
+    if (!el || !uploadQueue.length) {
+      if (el) el.innerHTML = '';
+      if (sumEl) sumEl.textContent = '';
+      return;
+    }
+    const doneCnt = uploadQueue.filter((x) => x.status === 'done').length;
+    const skipCnt = uploadQueue.filter((x) => x.skipped).length;
+    const errCnt = uploadQueue.filter((x) => x.status === 'error').length;
+    if (sumEl) {
+      sumEl.textContent = `คิวทั้งหมด ${uploadQueue.length} ไฟล์ • เสร็จแล้ว ${doneCnt}` +
+        (skipCnt ? ` (ข้ามไฟล์ซ้ำ ${skipCnt})` : '') +
+        (errCnt ? ` • ผิดพลาด ${errCnt}` : '');
+    }
+    // Render active/error/queued first + latest completed (cap 50 DOM nodes for 1000+ file batches)
+    const activeItems = uploadQueue.filter((x) => x.status !== 'done').slice(0, 35);
+    const doneItems = uploadQueue.filter((x) => x.status === 'done').slice(-15).reverse();
+    const visible = activeItems.concat(doneItems);
+
+    el.innerHTML = visible.map((j) => {
       const pct = j.file.size ? Math.min(100, (j.offset * 100) / j.file.size) : (j.status === 'done' ? 100 : 0);
       const barCls = j.status === 'done' ? 'done' : j.status === 'error' ? 'err' : j.status === 'paused' ? 'warn' : '';
       let st = 'รอส่ง...';
       if (j.status === 'uploading') st = `กำลังส่ง ${pct.toFixed(1)}% • ${fmtSpeed(j.speedBps)}` + (j.retries ? ` (retry #${j.retries})` : '');
-      else if (j.status === 'done') st = '<span class="status-ok">✓ ส่งสำเร็จ</span>';
+      else if (j.status === 'done') st = j.skipped ? '<span class="status-ok">⏭ ข้าม (มีไฟล์นี้อยู่แล้ว)</span>' : '<span class="status-ok">✓ ส่งสำเร็จ</span>';
       else if (j.status === 'paused') st = '<span class="status-warn">หยุดชั่วคราว</span>';
       else if (j.status === 'error') st = `<span class="status-err">${escapeHtml(j.error)}</span>`;
 
@@ -316,10 +340,11 @@
       else if (j.status === 'paused' || j.status === 'error') actions = `<button class="btn sm primary" data-resume="${j.localId}">ส่งต่อ</button>`;
       if (j.status !== 'done') actions += ` <button class="btn sm danger" data-drop="${j.localId}">ลบ</button>`;
 
+      const displayName = j.subDir ? `${j.subDir}/${j.file.name}` : j.file.name;
       return `
         <div class="tx-item">
           <div class="tx-top">
-            <div class="tx-name">${escapeHtml(j.file.name)} ${j.resumed ? '<span class="badge info">Resumed</span>' : ''}</div>
+            <div class="tx-name">${escapeHtml(displayName)} ${j.resumed ? '<span class="badge info">Resumed</span>' : ''}</div>
             <div class="tx-actions">${actions}</div>
           </div>
           <div class="progress"><span class="${barCls}" style="width:${pct.toFixed(1)}%"></span></div>
@@ -362,13 +387,28 @@
 
   async function uploadSingleJob(job) {
     job.status = 'uploading'; renderClientQueue();
-    const fingerprint = `${job.file.name}|${job.file.size}|${job.file.lastModified}`;
+    const fingerprint = `${job.subDir}|${job.file.name}|${job.file.size}|${job.file.lastModified}`;
     let chunkSize = CHUNK_SIZE;
     try {
       const init = await api('/api/uploads/init', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ fileName: job.file.name, fileSize: job.file.size, lastModified: job.file.lastModified, fingerprint, source: 'Web UI' }),
+        body: JSON.stringify({
+          fileName: job.file.name,
+          fileSize: job.file.size,
+          lastModified: job.file.lastModified,
+          fingerprint,
+          subDir: job.subDir || '',
+          skipExisting: !!job.skipExisting,
+          source: 'Web UI',
+        }),
       });
+      if (init.skipped) {
+        job.offset = job.file.size;
+        job.skipped = true;
+        job.status = 'done';
+        renderClientQueue();
+        return;
+      }
       job.uploadId = init.uploadId; job.offset = init.offset || 0; job.resumed = !!init.resumed;
       if (init.chunkSize) chunkSize = init.chunkSize;
       renderClientQueue();
@@ -473,7 +513,9 @@
       loadOutbox();
     });
   } else {
-    $('fileInput').addEventListener('change', (e) => { if (e.target.files?.length) enqueueFiles(e.target.files); e.target.value = ''; });
+    $('fileInput').addEventListener('change', (e) => { if (e.target.files?.length) enqueueFiles(e.target.files, false); e.target.value = ''; });
+    $('folderInput').addEventListener('change', (e) => { if (e.target.files?.length) enqueueFiles(e.target.files, true); e.target.value = ''; });
+    $('pickFolderUploadBtn').addEventListener('click', () => $('folderInput').click());
     const dz = $('dropzone');
     ['dragenter', 'dragover'].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.add('dragover'); }));
     ['dragleave', 'drop'].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.remove('dragover'); }));

@@ -105,3 +105,48 @@ func TestResumableUploadAcrossRestart(t *testing.T) {
 		t.Fatalf("expected unique duplicate name, got %s", view2.FinalPath)
 	}
 }
+
+func TestNestedSubDirAndSkipExisting(t *testing.T) {
+	dir := t.TempDir()
+	mgr := NewManager(func() string { return dir })
+	payload := []byte("hello nested folder file content")
+
+	// Traversal segments like "../" must be stripped safely
+	initResp, err := mgr.InitUpload(InitRequest{
+		FileName:     "photo.jpg",
+		FileSize:     int64(len(payload)),
+		SubDir:       "../Album2026/Day1/Sub:Folder",
+		SkipExisting: true,
+	})
+	if err != nil {
+		t.Fatalf("InitUpload nested: %v", err)
+	}
+	if initResp.Skipped {
+		t.Fatalf("should not skip before file exists")
+	}
+	if _, err := mgr.WriteChunk(initResp.UploadID, 0, bytes.NewReader(payload), int64(len(payload))); err != nil {
+		t.Fatal(err)
+	}
+	view, err := mgr.CompleteUpload(initResp.UploadID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectedPath := filepath.Join(dir, "Album2026", "Day1", "Sub_Folder", "photo.jpg")
+	if view.FinalPath != expectedPath {
+		t.Fatalf("expected %s, got %s", expectedPath, view.FinalPath)
+	}
+
+	// Re-upload same folder with SkipExisting=true -> must skip immediately!
+	skipResp, err := mgr.InitUpload(InitRequest{
+		FileName:     "photo.jpg",
+		FileSize:     int64(len(payload)),
+		SubDir:       "Album2026/Day1/Sub:Folder",
+		SkipExisting: true,
+	})
+	if err != nil {
+		t.Fatalf("InitUpload skip: %v", err)
+	}
+	if !skipResp.Skipped || skipResp.Offset != int64(len(payload)) {
+		t.Fatalf("expected skipped=true offset=%d, got %+v", len(payload), skipResp)
+	}
+}

@@ -143,6 +143,7 @@ type InitRequest struct {
 	Fingerprint  string `json:"fingerprint"`
 	Source       string `json:"source"`
 	SubDir       string `json:"subDir,omitempty"`
+	SkipExisting bool   `json:"skipExisting,omitempty"`
 }
 
 type InitResponse struct {
@@ -150,6 +151,7 @@ type InitResponse struct {
 	Offset    int64  `json:"offset"`
 	ChunkSize int64  `json:"chunkSize"`
 	Resumed   bool   `json:"resumed"`
+	Skipped   bool   `json:"skipped,omitempty"`
 	DestDir   string `json:"destDir"`
 }
 
@@ -311,23 +313,69 @@ func (m *Manager) findResumable(destDir, fingerprint string, fileSize int64) (*s
 	return nil, false
 }
 
+func SanitizeSubDir(subDir string) string {
+	norm := strings.ReplaceAll(subDir, `\`, "/")
+	rawParts := strings.Split(norm, "/")
+	cleanParts := make([]string, 0, len(rawParts))
+	for _, p := range rawParts {
+		p = strings.TrimSpace(p)
+		if p == "" || p == "." || p == ".." {
+			continue
+		}
+		replacer := strings.NewReplacer(
+			"<", "_", ">", "_", ":", "_", `"`, "_",
+			"/", "_", `\`, "_", "|", "_", "?", "_", "*", "_",
+		)
+		p = replacer.Replace(p)
+		var b strings.Builder
+		for _, r := range p {
+			if r >= 32 && r != 127 {
+				b.WriteRune(r)
+			}
+		}
+		seg := strings.Trim(b.String(), ". ")
+		if seg != "" && seg != "." && seg != ".." {
+			cleanParts = append(cleanParts, seg)
+		}
+	}
+	return filepath.Join(cleanParts...)
+}
+
 func (m *Manager) InitUpload(req InitRequest) (*InitResponse, error) {
 	if req.FileSize < 0 {
 		return nil, errors.New("invalid file size")
 	}
 	destDir := m.getDestDir()
 	if req.SubDir != "" {
-		safeSub := SanitizeFileName(req.SubDir)
-		destDir = filepath.Join(destDir, safeSub)
+		safeSub := SanitizeSubDir(req.SubDir)
+		if safeSub != "" {
+			destDir = filepath.Join(destDir, safeSub)
+		}
 	}
 	if err := os.MkdirAll(destDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create dest dir: %w", err)
 	}
 
 	safeName := SanitizeFileName(req.FileName)
+
+	// Fast skip for folder resume: if destination already has exact same filename & byte size, skip immediately!
+	if req.SkipExisting {
+		existingPath := filepath.Join(destDir, safeName)
+		if st, err := os.Stat(existingPath); err == nil && !st.IsDir() && st.Size() == req.FileSize {
+			return &InitResponse{
+				UploadID:  "",
+				Offset:    req.FileSize,
+				ChunkSize: 4 << 20,
+				Resumed:   false,
+				Skipped:   true,
+				DestDir:   destDir,
+			}, nil
+		}
+	}
+
 	fp := req.Fingerprint
 	if fp == "" {
-		fp = fmt.Sprintf("%s|%d|%d", safeName, req.FileSize, req.LastModified)
+		fp = fmt.Sprintf("%s|%s|%d|%d", destDir, safeName, req.FileSize, req.LastModified)
 	}
 
 	// Check for existing partial upload to resume
