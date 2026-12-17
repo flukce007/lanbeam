@@ -47,6 +47,12 @@ func New(cfg *config.Config, tm *transfer.Manager, ob *outbox.Store, native Nati
 		native:   native,
 		mux:      http.NewServeMux(),
 	}
+	ob.SetOnChange(func() {
+		tm.Broadcast("outbox", map[string]any{
+			"items":    ob.List(),
+			"settings": ob.GetSettings(),
+		})
+	})
 	s.registerRoutes()
 	return s
 }
@@ -81,6 +87,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/browse", s.handleBrowse)
 	s.mux.HandleFunc("/api/config/dest", s.handleSetDest)
 	s.mux.HandleFunc("/api/open-dest", s.handleOpenDest)
+	s.mux.HandleFunc("/api/open-recycle-bin", s.handleOpenRecycleBin)
+	s.mux.HandleFunc("/api/recycle-bin/status", s.handleRecycleBinStatus)
 	s.mux.HandleFunc("/api/native/pick-folder", s.handleNativePickFolder)
 	s.mux.HandleFunc("/api/native/pick-files", s.handleNativePickFiles)
 
@@ -91,6 +99,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/uploads/", s.handleUploadDispatch)
 
 	s.mux.HandleFunc("/api/outbox", s.handleOutbox)
+	s.mux.HandleFunc("/api/outbox/settings", s.handleOutboxSettings)
 	s.mux.HandleFunc("/api/outbox/", s.handleOutboxItem)
 
 	sub, _ := fs.Sub(staticFS, "static")
@@ -253,6 +262,24 @@ func (s *Server) handleOpenDest(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = exec.Command("explorer.exe", target).Start()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleOpenRecycleBin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if err := disk.OpenRecycleBin(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleRecycleBinStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"drives": disk.GetRecycleBinStatus(),
+	})
 }
 
 func (s *Server) handleNativePickFolder(w http.ResponseWriter, r *http.Request) {
@@ -445,10 +472,18 @@ func (s *Server) handleUploadDispatch(w http.ResponseWriter, r *http.Request) {
 		})
 
 	case action == "complete" && r.Method == http.MethodPost:
-		view, err := s.transfer.CompleteUpload(id)
+		var req struct {
+			SHA256 string `json:"sha256"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		view, err := s.transfer.CompleteUpload(id, req.SHA256)
 		if err != nil {
 			if errors.Is(err, transfer.ErrNotFound) {
 				writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+				return
+			}
+			if errors.Is(err, transfer.ErrChecksumMismatch) {
+				writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": err.Error(), "code": "CHECKSUM_MISMATCH"})
 				return
 			}
 			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
@@ -479,7 +514,10 @@ func (s *Server) handleUploadDispatch(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleOutbox(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		writeJSON(w, http.StatusOK, map[string]any{"items": s.outbox.List()})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"items":    s.outbox.List(),
+			"settings": s.outbox.GetSettings(),
+		})
 	case http.MethodPost:
 		var req struct {
 			Path  string   `json:"path"`
@@ -499,18 +537,112 @@ func (s *Server) handleOutbox(w http.ResponseWriter, r *http.Request) {
 				added = append(added, it)
 			}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"added": added, "items": s.outbox.List()})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"added":    added,
+			"items":    s.outbox.List(),
+			"settings": s.outbox.GetSettings(),
+		})
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) handleOutboxSettings(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{"settings": s.outbox.GetSettings()})
+	case http.MethodPost:
+		var req outbox.Settings
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON"})
+			return
+		}
+		updated := s.outbox.UpdateSettings(req)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"settings": updated,
+			"items":    s.outbox.List(),
+		})
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
 }
 
 func (s *Server) handleOutboxItem(w http.ResponseWriter, r *http.Request) {
-	id := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/outbox/"), "/")
-	if id == "" {
+	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/outbox/"), "/")
+	if rest == "" {
 		http.NotFound(w, r)
 		return
 	}
+	parts := strings.Split(rest, "/")
+	id := parts[0]
+	action := ""
+	if len(parts) > 1 {
+		action = parts[1]
+	}
+
+	switch {
+	case action == "protect" && r.Method == http.MethodPost:
+		it, err := s.outbox.ToggleKeepProtected(id)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "not found"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"item": it})
+		return
+
+	case action == "meta" && r.Method == http.MethodGet:
+		it, err := s.outbox.ComputeSHA256(id)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"item":     it,
+			"settings": s.outbox.GetSettings(),
+		})
+		return
+
+	case action == "confirm-downloaded" && r.Method == http.MethodPost:
+		var req struct {
+			ReceivedBytes int64  `json:"receivedBytes"`
+			SHA256        string `json:"sha256"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON"})
+			return
+		}
+		res, err := s.outbox.ConfirmDownloaded(id, req.ReceivedBytes, req.SHA256)
+		if err != nil {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+		return
+
+	case action == "confirm-permanent" && r.Method == http.MethodPost:
+		it, err := s.outbox.ConfirmPermanentDelete(id)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"item": it})
+		return
+
+	case action == "keep-pending" && r.Method == http.MethodPost:
+		it, err := s.outbox.KeepPendingFile(id)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"item": it})
+		return
+	}
+
+	if action != "" {
+		http.NotFound(w, r)
+		return
+	}
+
 	if r.Method == http.MethodDelete {
 		s.outbox.Remove(id)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})

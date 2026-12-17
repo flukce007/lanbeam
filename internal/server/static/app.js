@@ -6,6 +6,11 @@
   let serverInfo = null;
   let drivesCache = [];
   let serverTransfersMap = new Map();
+  let outboxSettings = {
+    deleteAfterSend: false,
+    allowPermanentFallback: false,
+    filter: { excludeExtensions: [], includeExtensions: [], excludeKeywords: [], minSizeMB: 0 },
+  };
   let browserMode = 'dest';
   let currentBrowsePath = '';
   let currentParentPath = '';
@@ -183,6 +188,10 @@
           serverTransfersMap.set(msg.data.id, msg.data);
           renderServerTransfers();
           if (msg.data.status === 'completed') loadDrives();
+        } else if (msg.type === 'outbox' && msg.data) {
+          if (msg.data.settings) applyOutboxSettingsToUI(msg.data.settings);
+          renderOutboxItems(msg.data.items || []);
+          refreshRecycleStatus();
         }
       } catch {}
     };
@@ -213,6 +222,7 @@
             ? '<span class="status-warn">ยกเลิกแล้ว</span>'
             : `<span class="status-err">ผิดพลาด: ${escapeHtml(t.error || '')}</span>`;
       const resumedBadge = t.resumed ? '<span class="badge info">Resumed</span>' : '';
+      const verifiedBadge = t.verified ? '<span class="badge ok">SHA-256 ✓</span>' : '';
       const openBtn = (t.status === 'completed' && canOpenLocal && t.finalPath)
         ? `<button class="btn sm" data-open="${escapeHtml(t.finalPath)}">แสดงในโฟลเดอร์</button>` : '';
       const cancelBtn = (t.status === 'receiving')
@@ -220,7 +230,7 @@
       return `
         <div class="tx-item">
           <div class="tx-top">
-            <div class="tx-name">${escapeHtml(t.fileName)} ${resumedBadge}</div>
+            <div class="tx-name">${escapeHtml(t.fileName)} ${resumedBadge} ${verifiedBadge}</div>
             <div class="tx-actions">${openBtn}${cancelBtn}</div>
           </div>
           <div class="progress"><span class="${barCls}" style="width:${pct}%"></span></div>
@@ -240,39 +250,180 @@
     });
   }
 
-  // ===== Outbox =====
+  // ===== Recycle Bin Shortcut & Outbox Policy/Filters =====
+  async function openRecycleBin() {
+    try { await api('/api/open-recycle-bin', { method: 'POST' }); } catch {}
+  }
+
+  async function refreshRecycleStatus() {
+    if (!isDesktopApp) return;
+    try {
+      const data = await api('/api/recycle-bin/status');
+      const drives = data.drives || [];
+      let totalUsed = 0, totalItems = 0;
+      drives.forEach((d) => { if (d.supported) { totalUsed += (d.usedBytes || 0); totalItems += (d.numItems || 0); } });
+      const btn = $('dOpenRecycleBinBtn');
+      if (btn) {
+        btn.textContent = totalItems > 0
+          ? `🗑️ เปิดถังขยะ Windows (${totalItems} ไฟล์ • ${fmtBytes(totalUsed)})`
+          : '🗑️ เปิดถังขยะ Windows (ว่าง)';
+      }
+    } catch {}
+  }
+
+  function parseCsvList(str) {
+    return String(str || '').split(/[,;\s]+/).map((x) => x.trim()).filter(Boolean);
+  }
+
+  function applyOutboxSettingsToUI(st) {
+    outboxSettings = st || outboxSettings;
+    if (!isDesktopApp) return;
+    const f = outboxSettings.filter || {};
+    if ($('dDeleteAfterSendCb')) $('dDeleteAfterSendCb').checked = !!outboxSettings.deleteAfterSend;
+    if ($('fExcludeExt') && document.activeElement !== $('fExcludeExt')) $('fExcludeExt').value = (f.excludeExtensions || []).join(', ');
+    if ($('fIncludeExt') && document.activeElement !== $('fIncludeExt')) $('fIncludeExt').value = (f.includeExtensions || []).join(', ');
+    if ($('fExcludeKw') && document.activeElement !== $('fExcludeKw')) $('fExcludeKw').value = (f.excludeKeywords || []).join(', ');
+    if ($('fMinSizeMb') && document.activeElement !== $('fMinSizeMb')) $('fMinSizeMb').value = String(f.minSizeMB || 0);
+  }
+
+  async function saveOutboxSettings(patch) {
+    const next = {
+      deleteAfterSend: patch.deleteAfterSend !== undefined ? patch.deleteAfterSend : outboxSettings.deleteAfterSend,
+      allowPermanentFallback: patch.allowPermanentFallback !== undefined ? patch.allowPermanentFallback : outboxSettings.allowPermanentFallback,
+      filter: patch.filter || outboxSettings.filter,
+    };
+    const res = await api('/api/outbox/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(next),
+    });
+    if (res.settings) applyOutboxSettingsToUI(res.settings);
+    renderOutboxItems(res.items || []);
+  }
+
   async function loadOutbox() {
     try {
       const data = await api('/api/outbox');
-      const items = data.items || [];
-      if (isDesktopApp) $('dOutboxCount').textContent = String(items.length);
-      const el = isDesktopApp ? $('dOutboxList') : $('outboxList');
-      if (!items.length) {
-        el.innerHTML = isDesktopApp
-          ? `<div class="empty-hero"><div class="empty-ico">📲</div><div class="empty-title">ยังไม่มีไฟล์ในรายการส่งไปมือถือ</div><div class="empty-desc">กดปุ่ม <b>+ เลือกไฟล์จาก PC</b> ด้านบน แล้วเปิดหน้าเว็บจากมือถือเพื่อดาวน์โหลด</div></div>`
-          : '<div class="empty">ยังไม่มีไฟล์ในกล่องส่งออก</div>';
-        return;
+      if (data.settings) applyOutboxSettingsToUI(data.settings);
+      renderOutboxItems(data.items || []);
+      refreshRecycleStatus();
+    } catch {}
+  }
+
+  function renderOutboxItems(items) {
+    if (isDesktopApp) {
+      $('dOutboxCount').textContent = String(items.length);
+      // Calculate if any active deletable item cannot fit into Recycle Bin
+      const activeBlockedRecycle = outboxSettings.deleteAfterSend
+        ? items.filter((it) => it.status !== 'trashed' && it.status !== 'deleted_permanently' && !it.filterBlocked && it.recycleCheck && !it.recycleCheck.canRecycle)
+        : [];
+      const warnEl = $('dTrashFullBanner');
+      const riskEl = $('dRiskAcceptedBanner');
+      if (outboxSettings.deleteAfterSend && outboxSettings.allowPermanentFallback) {
+        warnEl.classList.add('hidden');
+        riskEl.classList.remove('hidden');
+      } else if (activeBlockedRecycle.length > 0) {
+        riskEl.classList.add('hidden');
+        warnEl.classList.remove('hidden');
+        const firstReason = activeBlockedRecycle[0].recycleCheck?.reason || 'ถังขยะเต็มหรือไม่รองรับไดรฟ์นี้';
+        $('dTrashFullText').textContent = `⚠️ พบ ${activeBlockedRecycle.length} ไฟล์ที่ลงถังขยะ Windows ไม่ได้ (${firstReason}) — หากไม่กดยอมรับความเสี่ยง ไฟล์เหล่านี้จะถูกเก็บไว้ไม่ลบถาวร`;
+      } else {
+        warnEl.classList.add('hidden');
+        riskEl.classList.add('hidden');
       }
-      const canRemove = isDesktopApp || serverInfo?.isLocalClient;
-      el.innerHTML = items.map((it) => `
+    }
+
+    const el = isDesktopApp ? $('dOutboxList') : $('outboxList');
+    if (!items.length) {
+      el.innerHTML = isDesktopApp
+        ? `<div class="empty-hero"><div class="empty-ico">📲</div><div class="empty-title">ยังไม่มีไฟล์ในรายการส่งไปมือถือ</div><div class="empty-desc">กดปุ่ม <b>+ เลือกไฟล์จาก PC</b> ด้านบน แล้วเปิดแอป <b>LanBeam</b> บนมือถือเพื่อรับไฟล์ (หรือเปิดหน้าเว็บจากมือถือ)</div></div>`
+        : '<div class="empty">ยังไม่มีไฟล์ในกล่องส่งออก</div>';
+      return;
+    }
+    const canManage = isDesktopApp || serverInfo?.isLocalClient;
+    el.innerHTML = items.map((it) => {
+      const badges = [];
+      if (it.status === 'trashed') {
+        badges.push('<span class="badge ok">🗑️ ย้ายลงถังขยะแล้ว</span>');
+      } else if (it.status === 'deleted_permanently') {
+        badges.push('<span class="badge err">🔥 ลบถาวรแล้ว</span>');
+      } else if (it.status === 'trash_full_pending') {
+        badges.push('<span class="badge warn">⚠️ ถังขยะเต็ม (รอยืนยันลบถาวร)</span>');
+      } else if (it.status === 'kept_filtered') {
+        badges.push(`<span class="badge info">🛡️ เก็บไว้ (${escapeHtml(it.filterReason || it.statusNote || 'ฟิลเตอร์')})</span>`);
+      } else if (it.status === 'downloaded') {
+        badges.push('<span class="badge ok">✓ ส่งแล้ว (เก็บต้นทางไว้)</span>');
+      } else if (outboxSettings.deleteAfterSend) {
+        if (it.filterBlocked) {
+          badges.push(`<span class="badge info">🛡️ ไม่ลบ: ${escapeHtml(it.filterReason || '')}</span>`);
+        } else if (it.recycleCheck && !it.recycleCheck.canRecycle) {
+          badges.push(`<span class="badge warn">⚠️ ลงถังขยะไม่ได้ (${escapeHtml(it.recycleCheck.driveRoot || '')})</span>`);
+        } else {
+          badges.push('<span class="badge err">🗑️ จะย้ายลงถังขยะหลังส่ง</span>');
+        }
+      }
+
+      const isGone = it.status === 'trashed' || it.status === 'deleted_permanently';
+      const protectBtn = (canManage && !isGone)
+        ? `<button class="btn sm ${it.keepProtected ? 'primary' : ''}" data-protect-outbox="${escapeHtml(it.id)}" title="ล็อกไม่ให้ลบไฟล์นี้">${it.keepProtected ? '🛡️ ล็อกเก็บไว้' : '🛡️ เก็บไว้'}</button>`
+        : '';
+      const dlBtn = (!isDesktopApp && !isGone)
+        ? `<a class="btn sm primary" href="/api/outbox/${encodeURIComponent(it.id)}" download="${escapeHtml(it.name)}">ดาวน์โหลด</a>`
+        : '';
+      const pendingBar = (canManage && it.status === 'trash_full_pending')
+        ? `<div class="pending-bar">
+            <span>⚠️ ส่งไปมือถือครบแล้ว แต่ลงถังขยะไม่ได้: ${escapeHtml(it.statusNote || '')}</span>
+            <div style="display:flex;gap:6px">
+              <button class="btn sm" data-keep-pending="${escapeHtml(it.id)}">🛡️ เก็บไฟล์ไว้</button>
+              <button class="btn sm danger" data-perm-delete="${escapeHtml(it.id)}">🔥 ยอมรับความเสี่ยง ลบถาวร</button>
+            </div>
+          </div>`
+        : '';
+
+      return `
         <div class="tx-item">
           <div class="tx-top">
-            <div class="tx-name">📄 ${escapeHtml(it.name)}</div>
+            <div class="tx-name">📄 ${escapeHtml(it.name)} ${badges.join(' ')}</div>
             <div class="tx-actions">
-              ${!isDesktopApp ? `<a class="btn sm primary" href="/api/outbox/${encodeURIComponent(it.id)}" download="${escapeHtml(it.name)}">ดาวน์โหลด</a>` : ''}
-              ${canRemove ? `<button class="btn sm danger" data-rm-outbox="${escapeHtml(it.id)}">นำออก</button>` : ''}
+              ${dlBtn}
+              ${protectBtn}
+              ${canManage ? `<button class="btn sm danger" data-rm-outbox="${escapeHtml(it.id)}">นำออก</button>` : ''}
             </div>
           </div>
-          <div class="tx-meta"><span>${fmtBytes(it.size)}</span></div>
-        </div>`).join('');
+          <div class="tx-meta">
+            <span>${fmtBytes(it.size)}</span>
+            ${it.statusNote ? `<span>${escapeHtml(it.statusNote)}</span>` : ''}
+            ${it.downloadCount > 0 ? `<span>โหลดแล้ว ${it.downloadCount} ครั้ง</span>` : ''}
+          </div>
+          ${pendingBar}
+        </div>`;
+    }).join('');
 
-      el.querySelectorAll('[data-rm-outbox]').forEach((b) => {
-        b.addEventListener('click', async () => {
-          await api(`/api/outbox/${b.dataset.rmOutbox}`, { method: 'DELETE' });
-          loadOutbox();
-        });
+    el.querySelectorAll('[data-rm-outbox]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        await api(`/api/outbox/${b.dataset.rmOutbox}`, { method: 'DELETE' });
+        loadOutbox();
       });
-    } catch {}
+    });
+    el.querySelectorAll('[data-protect-outbox]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        await api(`/api/outbox/${b.dataset.protectOutbox}/protect`, { method: 'POST' });
+        loadOutbox();
+      });
+    });
+    el.querySelectorAll('[data-perm-delete]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        if (!confirm('ยืนยันยอมรับความเสี่ยงเพื่อลบไฟล์ต้นทางนี้แบบถาวร (ไม่สามารถกู้คืนจากถังขยะได้)?')) return;
+        await api(`/api/outbox/${b.dataset.permDelete}/confirm-permanent`, { method: 'POST' });
+        loadOutbox();
+      });
+    });
+    el.querySelectorAll('[data-keep-pending]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        await api(`/api/outbox/${b.dataset.keepPending}/keep-pending`, { method: 'POST' });
+        loadOutbox();
+      });
+    });
   }
 
   // ===== Mobile Web Resumable Uploader =====
@@ -498,8 +649,38 @@
   if (isDesktopApp) {
     $('dPickFolderBtn').addEventListener('click', pickNativeFolder);
     $('dOpenFolderBtn').addEventListener('click', () => api('/api/open-dest', { method: 'POST', body: '{}' }));
-    $('dRefreshDrivesBtn').addEventListener('click', loadInfoAndDrives);
+    $('dOpenRecycleBinBtn').addEventListener('click', openRecycleBin);
+    $('dOutboxRecycleBtn').addEventListener('click', openRecycleBin);
+    $('dBannerOpenRecycleBtn').addEventListener('click', openRecycleBin);
+    $('dRefreshDrivesBtn').addEventListener('click', () => { loadInfoAndDrives(); refreshRecycleStatus(); });
     $('dAddFilesBtn').addEventListener('click', pickNativeFiles);
+
+    $('dDeleteAfterSendCb').addEventListener('change', (e) => {
+      const checked = !!e.target.checked;
+      saveOutboxSettings({ deleteAfterSend: checked, allowPermanentFallback: checked ? outboxSettings.allowPermanentFallback : false });
+    });
+    $('dToggleFilterBtn').addEventListener('click', () => {
+      $('dFilterPanel').classList.toggle('hidden');
+    });
+    $('dSaveFilterBtn').addEventListener('click', async () => {
+      await saveOutboxSettings({
+        filter: {
+          excludeExtensions: parseCsvList($('fExcludeExt').value),
+          includeExtensions: parseCsvList($('fIncludeExt').value),
+          excludeKeywords: parseCsvList($('fExcludeKw').value),
+          minSizeMB: Math.max(0, parseInt($('fMinSizeMb').value || '0', 10) || 0),
+        },
+      });
+      $('dSaveFilterBtn').textContent = 'บันทึกแล้ว ✓';
+      setTimeout(() => ($('dSaveFilterBtn').textContent = 'บันทึกฟิลเตอร์'), 1200);
+    });
+    $('dAcceptPermRiskBtn').addEventListener('click', () => {
+      if (!confirm('⚠️ คำเตือนความเสี่ยง:\nไฟล์ที่ถังขยะ Windows ไม่พอรองรับ (หรืออยู่บนไดรฟ์ USB/exFAT ที่ไม่มีถังขยะ) จะถูก "ลบถาวร" ทันทีหลังส่งไปมือถือและตรวจสอบ SHA-256 ผ่าน 100%\n\nคุณยอมรับความเสี่ยงนี้หรือไม่?')) return;
+      saveOutboxSettings({ allowPermanentFallback: true });
+    });
+    $('dRevokePermRiskBtn').addEventListener('click', () => {
+      saveOutboxSettings({ allowPermanentFallback: false });
+    });
 
     $('tabIncoming').addEventListener('click', () => {
       $('tabIncoming').classList.add('active'); $('tabOutbox').classList.remove('active');

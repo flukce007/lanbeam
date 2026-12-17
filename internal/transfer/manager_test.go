@@ -3,6 +3,9 @@ package transfer
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -69,9 +72,20 @@ func TestResumableUploadAcrossRestart(t *testing.T) {
 		t.Fatalf("WriteChunk part2 failed: got=%d err=%v", got2, err)
 	}
 
-	view, err := mgr2.CompleteUpload(resumeResp.UploadID)
+	sum := sha256.Sum256(data)
+	wantHash := hex.EncodeToString(sum[:])
+
+	// Wrong checksum must be rejected and NOT complete
+	if _, err := mgr2.CompleteUpload(resumeResp.UploadID, "0000000000000000000000000000000000000000000000000000000000000000"); !errors.Is(err, ErrChecksumMismatch) {
+		t.Fatalf("expected ErrChecksumMismatch, got %v", err)
+	}
+
+	view, err := mgr2.CompleteUpload(resumeResp.UploadID, wantHash)
 	if err != nil {
 		t.Fatalf("CompleteUpload: %v", err)
+	}
+	if !view.Verified || view.SHA256 != wantHash {
+		t.Fatalf("expected verified sha256=%s, got verified=%v sha256=%s", wantHash, view.Verified, view.SHA256)
 	}
 
 	saved, err := os.ReadFile(view.FinalPath)
@@ -97,7 +111,7 @@ func TestResumableUploadAcrossRestart(t *testing.T) {
 	if _, err := mgr2.WriteChunk(init2.UploadID, 0, bytes.NewReader(data), int64(len(data))); err != nil {
 		t.Fatal(err)
 	}
-	view2, err := mgr2.CompleteUpload(init2.UploadID)
+	view2, err := mgr2.CompleteUpload(init2.UploadID, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,7 +141,7 @@ func TestNestedSubDirAndSkipExisting(t *testing.T) {
 	if _, err := mgr.WriteChunk(initResp.UploadID, 0, bytes.NewReader(payload), int64(len(payload))); err != nil {
 		t.Fatal(err)
 	}
-	view, err := mgr.CompleteUpload(initResp.UploadID)
+	view, err := mgr.CompleteUpload(initResp.UploadID, "")
 	if err != nil {
 		t.Fatal(err)
 	}

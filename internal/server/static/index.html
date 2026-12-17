@@ -33,6 +33,7 @@
           <button class="btn primary sm" id="dPickFolderBtn" type="button">📂 เปลี่ยนโฟลเดอร์</button>
           <button class="btn sm" id="dOpenFolderBtn" type="button">เปิด</button>
         </div>
+        <button class="btn sm trash-shortcut-btn" id="dOpenRecycleBinBtn" type="button">🗑️ เปิดถังขยะ Windows</button>
       </div>
 
       <div class="sb-section">
@@ -79,11 +80,62 @@
       </div>
 
       <div class="pane-body hidden" id="paneOutbox">
+        <div class="outbox-policy-card" id="dOutboxPolicyCard">
+          <div class="policy-top">
+            <label class="chk-row danger-chk">
+              <input type="checkbox" id="dDeleteAfterSendCb" />
+              <span>🗑️ ส่งไปมือถือเสร็จแล้วย้ายต้นทางลงถังขยะ Windows (ตรวจ SHA-256 100%)</span>
+            </label>
+            <div class="policy-btns">
+              <button class="btn sm" id="dToggleFilterBtn" type="button">🎛️ ฟิลเตอร์ไม่ลบ</button>
+              <button class="btn sm" id="dOutboxRecycleBtn" type="button">🗑️ ถังขยะ</button>
+            </div>
+          </div>
+
+          <div class="policy-warn hidden" id="dTrashFullBanner">
+            <div class="policy-warn-text" id="dTrashFullText">⚠️ มีไฟล์ที่ลงถังขยะ Windows ไม่ได้ (ถังขยะเต็มหรือไดรฟ์ไม่รองรับ)</div>
+            <div class="policy-warn-actions">
+              <button class="btn sm" id="dBannerOpenRecycleBtn" type="button">🗑️ เปิดถังขยะเพื่อเคลียร์</button>
+              <button class="btn sm danger" id="dAcceptPermRiskBtn" type="button">⚠️ ยอมรับความเสี่ยง (ลบถาวรส่วนที่ลงถังขยะไม่ได้)</button>
+            </div>
+          </div>
+
+          <div class="policy-risk-accepted hidden" id="dRiskAcceptedBanner">
+            <span>⚠️ เปิดโหมดยอมรับความเสี่ยง: ไฟล์ที่ลงถังขยะไม่ได้จะถูกลบถาวรหลังส่งและตรวจ SHA-256 ผ่าน</span>
+            <button class="btn sm" id="dRevokePermRiskBtn" type="button">ปิดโหมดลบถาวร</button>
+          </div>
+
+          <div class="filter-panel hidden" id="dFilterPanel">
+            <div class="filter-grid">
+              <label class="f-field">
+                <span>ยกเว้นนามสกุล (ไม่ลบ)</span>
+                <input type="text" id="fExcludeExt" class="path-input" placeholder="เช่น jpg, png, pdf" />
+              </label>
+              <label class="f-field">
+                <span>ลบเฉพาะนามสกุล (เว้นว่าง=ทั้งหมด)</span>
+                <input type="text" id="fIncludeExt" class="path-input" placeholder="เช่น mp4, mov, mkv" />
+              </label>
+              <label class="f-field">
+                <span>ยกเว้นชื่อไฟล์ที่มีคำว่า</span>
+                <input type="text" id="fExcludeKw" class="path-input" placeholder="เช่น keep, final, edit" />
+              </label>
+              <label class="f-field">
+                <span>ลบเฉพาะไฟล์ใหญ่กว่า (MB)</span>
+                <input type="number" id="fMinSizeMb" class="path-input" min="0" value="0" />
+              </label>
+            </div>
+            <div class="filter-actions">
+              <span class="filter-hint">สามารถกดปุ่ม 🛡️ บนแต่ละไฟล์เพื่อล็อกยกเว้นเฉพาะไฟล์ได้ด้วย</span>
+              <button class="btn primary sm" id="dSaveFilterBtn" type="button">บันทึกฟิลเตอร์</button>
+            </div>
+          </div>
+        </div>
+
         <div id="dOutboxList" class="transfer-list">
           <div class="empty-hero">
             <div class="empty-ico">📲</div>
             <div class="empty-title">ยังไม่มีไฟล์ในรายการส่งไปมือถือ</div>
-            <div class="empty-desc">กดปุ่ม <b>+ เลือกไฟล์จาก PC</b> ด้านบน แล้วเปิดหน้าเว็บจากมือถือเพื่อดาวน์โหลด</div>
+            <div class="empty-desc">กดปุ่ม <b>+ เลือกไฟล์จาก PC</b> ด้านบน แล้วเปิดแอป <b>LanBeam</b> บนมือถือเพื่อรับไฟล์ (หรือเปิดหน้าเว็บจากมือถือ)</div>
           </div>
         </div>
       </div>

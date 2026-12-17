@@ -2,10 +2,12 @@ package transfer
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"log"
 	"os"
@@ -33,6 +35,7 @@ var (
 	ErrOffsetMismatch   = errors.New("offset mismatch")
 	ErrInsufficientDisk = errors.New("insufficient disk space")
 	ErrIncompleteFile   = errors.New("file size incomplete")
+	ErrChecksumMismatch = errors.New("sha256 checksum mismatch")
 )
 
 type OffsetMismatchError struct {
@@ -87,6 +90,8 @@ type TransferView struct {
 	Status        Status  `json:"status"`
 	Resumed       bool    `json:"resumed"`
 	Source        string  `json:"source"`
+	SHA256        string  `json:"sha256,omitempty"`
+	Verified      bool    `json:"verified,omitempty"`
 	Error         string  `json:"error,omitempty"`
 	UpdatedAt     int64   `json:"updatedAt"`
 }
@@ -97,6 +102,10 @@ type session struct {
 	partPath     string
 	metaPath     string
 	file         *os.File
+	hasher       hash.Hash
+	hashedBytes  int64
+	sha256Hex    string
+	verified     bool
 	status       Status
 	resumed      bool
 	finalPath    string
@@ -131,6 +140,8 @@ func (s *session) viewLocked() TransferView {
 		Status:        s.status,
 		Resumed:       s.resumed,
 		Source:        s.meta.Source,
+		SHA256:        s.sha256Hex,
+		Verified:      s.verified,
 		Error:         s.errMsg,
 		UpdatedAt:     s.updatedAt,
 	}
@@ -192,6 +203,10 @@ func (m *Manager) Unsubscribe(ch chan string) {
 	delete(m.subscribers, ch)
 	m.subMu.Unlock()
 	close(ch)
+}
+
+func (m *Manager) Broadcast(eventType string, payload any) {
+	m.broadcast(eventType, payload)
 }
 
 func (m *Manager) broadcast(eventType string, payload any) {
@@ -447,6 +462,8 @@ func (m *Manager) InitUpload(req InitRequest) (*InitResponse, error) {
 		partPath:    partPath,
 		metaPath:    metaPath,
 		file:        f,
+		hasher:      sha256.New(),
+		hashedBytes: 0,
 		status:      StatusReceiving,
 		startedAt:   now,
 		windowStart: now,
@@ -530,6 +547,10 @@ func (m *Manager) WriteChunk(id string, offset int64, body io.Reader, contentLen
 		if nr > 0 {
 			nw, werr := s.file.Write(buf[:nr])
 			if nw > 0 {
+				if s.hasher != nil && s.hashedBytes == s.meta.ReceivedBytes {
+					_, _ = s.hasher.Write(buf[:nw])
+					s.hashedBytes += int64(nw)
+				}
 				written += int64(nw)
 				s.meta.ReceivedBytes += int64(nw)
 				s.windowBytes += int64(nw)
@@ -604,7 +625,7 @@ func uniquePath(dir, name string) string {
 	return filepath.Join(dir, fmt.Sprintf("%s_%d%s", base, time.Now().Unix(), ext))
 }
 
-func (m *Manager) CompleteUpload(id string) (*TransferView, error) {
+func (m *Manager) CompleteUpload(id string, expectedSHA256 string) (*TransferView, error) {
 	m.mu.RLock()
 	s, ok := m.sessions[id]
 	m.mu.RUnlock()
@@ -625,7 +646,38 @@ func (m *Manager) CompleteUpload(id string) (*TransferView, error) {
 		return nil, fmt.Errorf("%w: got %d of %d bytes", ErrIncompleteFile, got, want)
 	}
 
+	// Compute/finalize SHA-256 (falls back to streaming read of .part if resumed across restart)
+	var actualSHA256 string
+	if s.hasher != nil && s.hashedBytes == s.meta.FileSize {
+		actualSHA256 = hex.EncodeToString(s.hasher.Sum(nil))
+	} else if s.file != nil {
+		if _, err := s.file.Seek(0, io.SeekStart); err == nil {
+			h := sha256.New()
+			bufPtr := m.bufPool.Get().(*[]byte)
+			_, copyErr := io.CopyBuffer(h, s.file, *bufPtr)
+			m.bufPool.Put(bufPtr)
+			if copyErr == nil {
+				actualSHA256 = hex.EncodeToString(h.Sum(nil))
+			}
+		}
+	}
+
+	expectedClean := strings.ToLower(strings.TrimSpace(expectedSHA256))
+	if expectedClean != "" {
+		if actualSHA256 == "" || actualSHA256 != expectedClean {
+			s.errMsg = fmt.Sprintf("SHA-256 mismatch (expected %s, got %s)", expectedClean, actualSHA256)
+			v := s.viewLocked()
+			s.mu.Unlock()
+			m.broadcast("transfer", v)
+			return nil, fmt.Errorf("%w: expected %s, got %s", ErrChecksumMismatch, expectedClean, actualSHA256)
+		}
+	}
+
 	if s.file != nil {
+		// Flush buffered bytes to physical disk before rename (crucial for exFAT/USB drives before source deletion!)
+		if err := s.file.Sync(); err != nil {
+			log.Printf("[transfer] Sync warning for %s: %v", s.partPath, err)
+		}
 		// Close file handle before rename (required on Windows & exFAT)
 		_ = s.file.Close()
 		s.file = nil
@@ -654,6 +706,8 @@ func (m *Manager) CompleteUpload(id string) (*TransferView, error) {
 
 	s.status = StatusCompleted
 	s.finalPath = finalPath
+	s.sha256Hex = actualSHA256
+	s.verified = expectedClean != "" && actualSHA256 == expectedClean
 	s.speedBps = 0
 	s.updatedAt = time.Now().UnixMilli()
 	bigFile := s.meta.FileSize >= (100 << 20)
