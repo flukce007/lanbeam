@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>LanBeam</title>
+  <title>LanBeam v1.4.2</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -13,7 +13,7 @@
       <div class="sb-brand">
         <div class="logo sm">⚡</div>
         <div>
-          <div class="sb-title">LanBeam</div>
+          <div class="sb-title">LanBeam <span class="ver-pill" id="dVerPill">v1.4.2</span></div>
           <div class="sb-sub" id="dSub">กำลังเริ่ม...</div>
         </div>
       </div>
@@ -21,6 +21,11 @@
       <div class="sb-status">
         <span class="dot live" id="dDot"></span>
         <span id="dStatusText">พร้อมรับไฟล์ (IPv4)</span>
+      </div>
+
+      <div class="sb-remote-mini" id="dRemoteMini">
+        <span class="dot-sm warn" id="dRemoteMiniDot"></span>
+        <span id="dRemoteMiniText">Tunnel นอกบ้าน: ปิดอยู่</span>
       </div>
 
       <div class="sb-section">
@@ -49,7 +54,7 @@
       <div class="sb-qr-box">
         <img id="dQrImg" src="/api/qr.png" alt="QR" class="sb-qr" />
         <div class="sb-qr-info">
-          <div class="sb-qr-title">เชื่อมต่อมือถือ</div>
+          <div class="sb-qr-title">เชื่อมต่อมือถือ (LAN)</div>
           <div class="sb-qr-url" id="dLanUrl">http://...</div>
           <div class="sb-qr-hint">เปิดแอป LanBeam หรือสแกนด้วยกล้อง</div>
         </div>
@@ -60,25 +65,62 @@
       <div class="pane-header">
         <div class="tabs">
           <button class="tab active" id="tabIncoming" type="button">📥 รับไฟล์ &amp; ประวัติ</button>
+          <button class="tab" id="tabNearby" type="button">📡 อุปกรณ์ใกล้เคียง (<span id="dPeerCount">0</span>)</button>
           <button class="tab" id="tabOutbox" type="button">📲 ส่งไปมือถือ (<span id="dOutboxCount">0</span>)</button>
+          <button class="tab" id="tabRemote" type="button">🌐 Remote (นอกบ้าน)</button>
         </div>
         <div class="pane-actions">
           <button class="btn primary sm hidden" id="dAddFilesBtn" type="button">+ เลือกไฟล์จาก PC</button>
-          <span class="badge ok">IPv4-Only</span>
+          <button class="btn primary sm hidden" id="dScanPeersTopBtn" type="button">🔍 สแกนอุปกรณ์</button>
+          <span class="badge ok">Parallel 4x</span>
           <span class="badge ok">exFAT-Safe</span>
         </div>
       </div>
 
+      <!-- TAB 1: INCOMING TRANSFERS -->
       <div class="pane-body" id="paneIncoming">
         <div id="dTransfersList" class="transfer-list">
           <div class="empty-hero">
             <div class="empty-ico">📡</div>
-            <div class="empty-title">พร้อมรับไฟล์จากมือถือผ่าน Wi-Fi (IPv4)</div>
-            <div class="empty-desc">เปิดแอป <b>LanBeam</b> หรือกด <b>แชร์ → LanBeam</b> จากแอป Files / Gallery บนมือถือได้เลย</div>
+            <div class="empty-title">พร้อมรับไฟล์ความเร็วสูง (Parallel Multi-Stream IPv4)</div>
+            <div class="empty-desc">เปิดแอป <b>LanBeam</b> หรือกด <b>แชร์ → LanBeam</b> จากมือถือ (ใช้งานได้ทั้ง Wi-Fi ในบ้าน และนอกบ้านผ่าน <b>EasyTier</b>)</div>
           </div>
         </div>
       </div>
 
+      <!-- TAB 2: LOCALSEND-STYLE NEARBY DEVICES -->
+      <div class="pane-body hidden" id="paneNearby">
+        <div class="nearby-header-card">
+          <div class="nearby-radar-wrap">
+            <div class="radar-ring" id="dRadarRing">
+              <div class="radar-core">📡</div>
+            </div>
+            <div>
+              <div class="nearby-title">ค้นหาอุปกรณ์ LanBeam ใกล้เคียง (LocalSend Style)</div>
+              <div class="nearby-sub" id="dNearbyStatus">แตะปุ่ม "สแกนอุปกรณ์" เพื่อค้นหา PC และมือถือใหม่ในวง Wi-Fi / EasyTier</div>
+            </div>
+          </div>
+          <button class="btn primary" id="dScanPeersBtn" type="button">🔍 สแกนตอนนี้</button>
+        </div>
+
+        <div id="dPeerSendToast" class="peer-toast hidden"></div>
+
+        <div class="section-heading">อุปกรณ์ที่พบตอนนี้</div>
+        <div id="dNearbyGrid" class="peer-grid">
+          <div class="empty-hero compact">
+            <div class="empty-ico">🔍</div>
+            <div class="empty-title">กำลังรอผลการสแกนอุปกรณ์ใกล้เคียง</div>
+            <div class="empty-desc">เปิด <b>LanBeam</b> บน PC เครื่องอื่น หรือเปิดแอป <b>LanBeam</b> บนมือถือ Android แล้วกดสแกน — อุปกรณ์ใหม่ที่ยังไม่รู้จักจะขึ้นป้าย <b>✨ อุปกรณ์ใหม่</b> พร้อมไอคอนแยกประเภท</div>
+          </div>
+        </div>
+
+        <div class="section-heading" style="margin-top:18px">อุปกรณ์ที่เคยรู้จักแล้ว (Known Devices)</div>
+        <div id="dKnownList" class="known-list">
+          <div class="empty">ยังไม่มีอุปกรณ์ที่บันทึกไว้</div>
+        </div>
+      </div>
+
+      <!-- TAB 3: OUTBOX -->
       <div class="pane-body hidden" id="paneOutbox">
         <div class="outbox-policy-card" id="dOutboxPolicyCard">
           <div class="policy-top">
@@ -139,6 +181,98 @@
           </div>
         </div>
       </div>
+
+      <!-- TAB 4: REMOTE ACCESS (CLOUDFLARE QUICK TUNNEL + MESH VPN) -->
+      <div class="pane-body hidden" id="paneRemote">
+        <div class="tunnel-hero-card" id="dTunnelCard">
+          <div class="tunnel-hero-top">
+            <div>
+              <div class="tunnel-hero-title">🌐 Tunnel นอกบ้าน (Cloudflare Quick Tunnel)</div>
+              <div class="tunnel-hero-sub" id="dTunnelSub">ไม่ต้องลง VPN บนมือถือ • ได้ลิงก์ HTTPS + QR + Token ป้องกัน 100% • ส่งไฟล์ใหญ่ 30+ GB ได้ (Parallel Chunk 4x)</div>
+            </div>
+            <div class="tunnel-hero-actions">
+              <button class="btn primary" id="dStartTunnelBtn" type="button">🌐 เปิด Tunnel นอกบ้าน</button>
+              <button class="btn danger hidden" id="dStopTunnelBtn" type="button">⏹ ปิด Tunnel</button>
+            </div>
+          </div>
+          <div class="tunnel-url-bar hidden" id="dTunnelUrlBar">
+            <span class="badge ok">● Online HTTPS</span>
+            <span class="badge info">✨ Auto-Sync มือถือแล้ว</span>
+            <code id="dTunnelLiveUrl">https://...</code>
+            <button class="btn sm" id="dCopyTunnelUrlBtn" type="button">คัดลอกลิงก์</button>
+          </div>
+          <div style="margin-top:9px">
+            <label class="chk-row" style="font-size:12px;color:#cbd5e1">
+              <input type="checkbox" id="dTunnelAutoStartCb" />
+              <span>⚡ เปิด Tunnel นอกบ้านอัตโนมัติทุกครั้งที่เปิด LanBeam (มือถือเชื่อมเองทันทีไม่ต้องวางลิงก์!)</span>
+            </label>
+          </div>
+          <div class="status-err hidden" id="dTunnelErr" style="font-size:12px;margin-top:6px"></div>
+        </div>
+
+        <div class="remote-grid">
+          <section class="card">
+            <div class="card-header">
+              <h2>🔑 ความปลอดภัย Remote &amp; Mesh VPN</h2>
+              <button class="btn sm" id="dRefreshRemoteBtn" type="button">🔄 รีเฟรช</button>
+            </div>
+
+            <div class="remote-setting-row">
+              <label class="chk-row">
+                <input type="checkbox" id="dRemoteEnabledCb" checked />
+                <span>เปิดรับการเชื่อมต่อจากนอกวง LAN (บังคับใช้ Remote Token ทุกครั้ง)</span>
+              </label>
+            </div>
+
+            <div class="remote-field">
+              <span class="f-label">🔑 Remote Pairing Token (กันคนนอกเข้าถึงแม้รู้ลิงก์ Tunnel)</span>
+              <div class="url-box">
+                <code id="dRemoteTokenCode">LB-...</code>
+                <button class="btn sm" id="dCopyTokenBtn" type="button">คัดลอก</button>
+                <button class="btn sm danger" id="dRegenTokenBtn" type="button">สุ่มใหม่</button>
+              </div>
+            </div>
+
+            <div class="remote-field">
+              <span class="f-label">🔗 Custom Remote URL (ไม่บังคับ — ถ้าเปิด Tunnel ด้านบนจะใช้ลิงก์ Tunnel อัตโนมัติ)</span>
+              <div class="url-box">
+                <input type="text" id="dRemoteCustomUrlInput" class="path-input" placeholder="เช่น https://... หรือ http://100.x.x.x:8765" />
+                <button class="btn primary sm" id="dSaveRemoteBtn" type="button">บันทึก</button>
+              </div>
+            </div>
+
+            <div id="dVpnStatusBox" class="vpn-status-box">
+              กำลังตรวจหา Mesh VPN adapter บนเครื่อง...
+            </div>
+          </section>
+
+          <section class="card">
+            <div class="card-header">
+              <h2>📱 สแกน QR / จับคู่มือถือใช้นอกบ้าน</h2>
+            </div>
+            <div id="dRemoteQrWrap" class="remote-qr-wrap">
+              <img id="dRemoteQrImg" class="qr-img hidden" alt="Remote Pairing QR" />
+              <div class="qr-info">
+                <div class="label" id="dRemotePairHint">
+                  กดปุ่ม <b>🌐 เปิด Tunnel นอกบ้าน</b> ด้านบน → จะได้ QR Code พร้อม Token ทันที:
+                </div>
+                <div class="url-box">
+                  <code id="dRemotePairUrl">กด "🌐 เปิด Tunnel นอกบ้าน" เพื่อสร้างลิงก์</code>
+                  <button class="btn sm primary" id="dCopyPairUrlBtn" type="button">คัดลอกลิงก์จับคู่</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="easytier-guide">
+              <div class="guide-title">🚀 วิธีส่งไฟล์จากมือถือนอกบ้าน (2 วิธี — ไม่ต้องลง VPN):</div>
+              <ol>
+                <li><b>เปิดผ่านเว็บมือถือทันที (0 แอปเพิ่ม):</b> สแกน QR ด้านบน หรือเปิดลิงก์ใน Chrome/Safari บนมือถือ → ปลดล็อก Token อัตโนมัติ ส่งไฟล์ใหญ่แบบ Parallel 4x ได้เลย!</li>
+                <li><b>ใช้ผ่านแอป LanBeam Android:</b> กด <b>คัดลอกลิงก์จับคู่</b> ส่งเข้าแชทตัวเอง → ในแอป LanBeam แตะ <b>🌐 Remote</b> → กด <b>📋 วางจาก Clipboard</b> → บันทึก! (รองรับส่งทั้งโฟลเดอร์ + Move-to-Trash)</li>
+              </ol>
+            </div>
+          </section>
+        </div>
+      </div>
     </main>
   </div>
 
@@ -148,31 +282,31 @@
       <div class="brand">
         <div class="logo">⚡</div>
         <div>
-          <h1>LanBeam</h1>
+          <h1>LanBeam <span class="ver-pill" id="wVerPill">v1.4.2</span></h1>
           <p class="subtitle" id="deviceSubtitle">กำลังเชื่อมต่อ...</p>
         </div>
       </div>
       <div class="badges">
-        <span class="badge ok">IPv4-Only</span>
+        <span class="badge ok">Parallel 4x</span>
         <span class="badge ok">exFAT-Safe</span>
-        <span class="badge info">Resumable</span>
+        <span class="badge info" id="wNetBadge">LAN IPv4</span>
       </div>
     </header>
 
     <section class="card upload-card" id="uploadCard">
       <div class="card-header">
-        <h2>📤 ส่งไฟล์เข้า PC</h2>
+        <h2>📤 ส่งไฟล์เข้า PC (High-Speed Parallel)</h2>
         <span class="pill" id="destSummaryPill">ปลายทาง: ...</span>
       </div>
       <label class="dropzone" id="dropzone" for="fileInput">
         <input type="file" id="fileInput" multiple hidden />
         <input type="file" id="folderInput" webkitdirectory directory multiple hidden />
-        <div class="drop-icon">🎬</div>
+        <div class="drop-icon">🚀</div>
         <div class="drop-title">แตะเพื่อเลือกไฟล์ / วิดีโอ (เลือกหลายไฟล์ได้)</div>
-        <div class="drop-hint">แบ่งส่งทีละ 4 MB • หลุดแล้วต่อจุดเดิมอัตโนมัติ • รองรับไฟล์ 30+ GB</div>
+        <div class="drop-hint">ส่งขนาน 4 streams • Adaptive 8–16 MB • หลุดแล้วต่อจุดเดิมอัตโนมัติ • รองรับ 30+ GB</div>
       </label>
       <div class="dest-actions" style="margin-top:10px">
-        <button class="btn primary sm" id="pickFolderUploadBtn" type="button">📂 เลือกทั้งโฟลเดอร์ (ส่งทุกไฟล์ข้างใน)</button>
+        <button class="btn primary sm" id="pickFolderUploadBtn" type="button">📂 เลือกทั้งโฟลเดอร์ (ส่งขนาน 3 ไฟล์พร้อมกัน)</button>
       </div>
       <div id="clientBatchSummary" class="hint" style="margin-top:8px"></div>
       <div id="clientQueue" class="transfer-list"></div>
@@ -232,6 +366,21 @@
         <div class="empty">ยังไม่มีไฟล์ในกล่องส่งออก</div>
       </div>
     </section>
+  </div>
+
+  <!-- Remote Token Prompt Modal (shown when accessing from outside LAN / EasyTier without token) -->
+  <div class="modal-backdrop hidden" id="tokenModal">
+    <div class="modal" style="max-width:440px">
+      <div class="modal-header">
+        <h3>🔑 ยืนยันตัวตน Remote Access</h3>
+      </div>
+      <div style="padding:16px; display:flex; flex-direction:column; gap:10px">
+        <div class="label">คุณกำลังเชื่อมต่อจากนอกวง LAN (เช่น EasyTier) กรุณากรอก Remote Token จากแท็บ <b>Remote (EasyTier)</b> บน PC:</div>
+        <input type="text" id="remoteTokenInput" class="path-input" placeholder="เช่น LB-A1B2C3D4E5F6" />
+        <div id="remoteTokenError" class="status-err" style="font-size:12px"></div>
+        <button class="btn primary" id="submitRemoteTokenBtn" type="button">🔓 เชื่อมต่อ</button>
+      </div>
+    </div>
   </div>
 
   <!-- Folder / File Browser Modal (fallback for web browser mode) -->

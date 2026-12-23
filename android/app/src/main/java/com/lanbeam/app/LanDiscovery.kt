@@ -1,5 +1,8 @@
 package com.lanbeam.app
 
+import android.content.Context
+import android.net.Uri
+import android.os.Build
 import android.util.Log
 import org.json.JSONObject
 import java.net.DatagramPacket
@@ -9,38 +12,295 @@ import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.NetworkInterface
 import java.net.URL
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 data class PeerPC(
+    val deviceId: String = "",
+    val deviceType: String = "windows",
+    val version: String = "",
     val name: String,
     val ip: String,
     val port: Int,
     val destDir: String,
     val freeBytes: Long,
-    val fileSystem: String
+    val fileSystem: String,
+    val isNew: Boolean = false,
+    val isRemote: Boolean = false,
+    val remoteProvider: String = "",
+    val baseUrlOverride: String = "",
+    val authToken: String = ""
 ) {
-    val baseUrl: String get() = "http://$ip:$port"
+    val baseUrl: String
+        get() = baseUrlOverride.trimEnd('/').ifBlank { "http://$ip:$port" }
+
+    val stableKey: String
+        get() = deviceId.ifBlank { "$ip:$port" }
+}
+
+data class RemoteProfile(
+    val remoteHostOrUrl: String = "",
+    val remotePort: Int = 8765,
+    val remoteToken: String = "",
+    val remoteProvider: String = "Cloudflare",
+    val pairedName: String = "",
+    val pairedDeviceId: String = "",
+    val pairedLanIp: String = ""
+) {
+    val hasRemote: Boolean get() = remoteHostOrUrl.isNotBlank() || canAutoSync
+    val canAutoSync: Boolean get() = pairedDeviceId.isNotBlank() && remoteToken.isNotBlank()
+
+    fun resolvedBaseUrl(): String {
+        val raw = remoteHostOrUrl.trim().trimEnd('/')
+        if (raw.isBlank()) return ""
+        return if (raw.startsWith("http://", true) || raw.startsWith("https://", true)) {
+            raw
+        } else {
+            "http://$raw:$remotePort"
+        }
+    }
+}
+
+object KnownDeviceStore {
+    private const val PREFS = "lanbeam_known_devices"
+    private const val KEY_DEVICE_ID = "self_device_id"
+    private const val KEY_KNOWN_IDS = "known_device_ids"
+    private const val KEY_REMOTE_HOST = "remote_host"
+    private const val KEY_REMOTE_PORT = "remote_port"
+    private const val KEY_REMOTE_TOKEN = "remote_token"
+    private const val KEY_REMOTE_PROVIDER = "remote_provider"
+    private const val KEY_REMOTE_NAME = "remote_name"
+    private const val KEY_REMOTE_DEV_ID = "remote_dev_id"
+    private const val KEY_REMOTE_LAN_IP = "remote_lan_ip"
+
+    fun getSelfDeviceId(ctx: Context): String {
+        val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val existing = p.getString(KEY_DEVICE_ID, null)
+        if (!existing.isNullOrBlank()) return existing
+        val created = "android-" + UUID.randomUUID().toString().replace("-", "").take(12)
+        p.edit().putString(KEY_DEVICE_ID, created).apply()
+        return created
+    }
+
+    fun isKnown(ctx: Context, deviceId: String): Boolean {
+        if (deviceId.isBlank()) return false
+        val set = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getStringSet(KEY_KNOWN_IDS, emptySet()) ?: emptySet()
+        return deviceId in set
+    }
+
+    fun markKnown(ctx: Context, deviceId: String) {
+        if (deviceId.isBlank()) return
+        val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val cur = HashSet(p.getStringSet(KEY_KNOWN_IDS, emptySet()) ?: emptySet())
+        if (cur.add(deviceId)) {
+            p.edit().putStringSet(KEY_KNOWN_IDS, cur).apply()
+        }
+    }
+
+    fun loadRemoteProfile(ctx: Context): RemoteProfile {
+        val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        return RemoteProfile(
+            remoteHostOrUrl = p.getString(KEY_REMOTE_HOST, "") ?: "",
+            remotePort = p.getInt(KEY_REMOTE_PORT, 8765),
+            remoteToken = p.getString(KEY_REMOTE_TOKEN, "") ?: "",
+            remoteProvider = p.getString(KEY_REMOTE_PROVIDER, "EasyTier") ?: "EasyTier",
+            pairedName = p.getString(KEY_REMOTE_NAME, "") ?: "",
+            pairedDeviceId = p.getString(KEY_REMOTE_DEV_ID, "") ?: "",
+            pairedLanIp = p.getString(KEY_REMOTE_LAN_IP, "") ?: ""
+        )
+    }
+
+    fun saveRemoteProfile(ctx: Context, profile: RemoteProfile) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(KEY_REMOTE_HOST, profile.remoteHostOrUrl.trim())
+            .putInt(KEY_REMOTE_PORT, profile.remotePort)
+            .putString(KEY_REMOTE_TOKEN, profile.remoteToken.trim())
+            .putString(KEY_REMOTE_PROVIDER, profile.remoteProvider.ifBlank { "EasyTier" })
+            .putString(KEY_REMOTE_NAME, profile.pairedName)
+            .putString(KEY_REMOTE_DEV_ID, profile.pairedDeviceId)
+            .putString(KEY_REMOTE_LAN_IP, profile.pairedLanIp)
+            .apply()
+        if (profile.pairedDeviceId.isNotBlank()) {
+            markKnown(ctx, profile.pairedDeviceId)
+        }
+    }
+
+    /**
+     * Parses a Remote Pairing URL generated by PC LanBeam v1.2.0, e.g.:
+     * http://10.126.126.1:8765/?token=LB-XXXX&lan=192.168.1.50&port=8765&name=MYPC&id=pc-abc&provider=EasyTier
+     */
+    fun parsePairingLink(rawInput: String): RemoteProfile? {
+        val trimmed = rawInput.trim()
+        if (trimmed.isBlank()) return null
+        return try {
+            val uri = Uri.parse(if ("://" in trimmed) trimmed else "http://$trimmed")
+            val scheme = uri.scheme?.lowercase() ?: "http"
+            val host = uri.host ?: return null
+            val port = if (uri.port > 0) uri.port else (uri.getQueryParameter("port")?.toIntOrNull() ?: 8765)
+            val baseUrl = if ((scheme == "https" && port == 443) || (scheme == "http" && port == 80)) {
+                "$scheme://$host"
+            } else {
+                "$scheme://$host:$port"
+            }
+            RemoteProfile(
+                remoteHostOrUrl = if (scheme == "https") baseUrl else host,
+                remotePort = port,
+                remoteToken = uri.getQueryParameter("token")?.trim() ?: "",
+                remoteProvider = uri.getQueryParameter("provider")?.ifBlank { "EasyTier" } ?: "EasyTier",
+                pairedName = uri.getQueryParameter("name") ?: "",
+                pairedDeviceId = uri.getQueryParameter("id") ?: "",
+                pairedLanIp = uri.getQueryParameter("lan") ?: ""
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
 }
 
 object LanDiscovery {
     private const val TAG = "LanBeamDiscovery"
     private const val DISCOVERY_PORT = 47891
     private const val DISCOVER_MAGIC = "LANBEAM_DISCOVER_V1"
+    const val APP_VERSION = "1.4.1"
 
-    fun discover(lastKnownIp: String?, lastKnownPort: Int = 8765, timeoutMs: Int = 1500): List<PeerPC> {
+    /**
+     * Zero-Copy LAN Auto-Pair: when on the same home Wi-Fi as the PC, fetches /api/info once to silently
+     * capture (deviceId, remoteToken, lanIp) so future outside-home connections work automatically via
+     * E2E-encrypted RemoteBeacon without ever pasting a link!
+     */
+    fun autoPairFromLan(ctx: Context, lanIp: String, port: Int): RemoteProfile? {
+        if (lanIp.isBlank()) return null
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL("http://$lanIp:$port/api/info").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 1800
+                readTimeout = 2000
+            }
+            if (conn.responseCode != 200) return null
+            val obj = JSONObject(conn.inputStream.bufferedReader(Charsets.UTF_8).readText())
+            val devId = obj.optString("deviceId", "").trim()
+            val tok = obj.optString("remoteToken", "").trim()
+            val name = obj.optString("deviceName", "PC").trim()
+            if (devId.isBlank() || tok.isBlank()) return null
+
+            val existing = KnownDeviceStore.loadRemoteProfile(ctx)
+            val pairUrl = obj.optString("remotePairingUrl", "").trim()
+            val parsedPair = if (pairUrl.isNotBlank()) KnownDeviceStore.parsePairingLink(pairUrl) else null
+            val nextHost = parsedPair?.remoteHostOrUrl?.ifBlank { existing.remoteHostOrUrl } ?: existing.remoteHostOrUrl
+            val nextProvider = parsedPair?.remoteProvider?.ifBlank { "Cloudflare" } ?: existing.remoteProvider.ifBlank { "Cloudflare" }
+
+            val updated = RemoteProfile(
+                remoteHostOrUrl = nextHost,
+                remotePort = port,
+                remoteToken = tok,
+                remoteProvider = nextProvider,
+                pairedName = name,
+                pairedDeviceId = devId,
+                pairedLanIp = lanIp
+            )
+            KnownDeviceStore.saveRemoteProfile(ctx, updated)
+            Log.i(TAG, "LAN Auto-Pair saved for $name ($devId) — Auto-Sync ready!")
+            updated
+        } catch (e: Exception) {
+            Log.w(TAG, "LAN Auto-Pair skipped: ${e.message}")
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    /**
+     * Fast pre-flight reachability check (2.5s for LAN, 4.5s for HTTPS Cloudflare Tunnel) so cross-network
+     * failures fail cleanly instead of hanging for 60+ seconds on repeated TCP SYN timeouts.
+     */
+    fun pingEndpoint(baseUrl: String, authToken: String = "", timeoutMs: Int = 2500): Pair<Boolean, String> {
+        var conn: HttpURLConnection? = null
+        return try {
+            val cleanBase = baseUrl.trimEnd('/')
+            val effectiveTimeout = if (cleanBase.startsWith("https://", true)) maxOf(timeoutMs, 4500) else timeoutMs
+            conn = (URL("$cleanBase/api/ping").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = effectiveTimeout
+                readTimeout = effectiveTimeout
+                if (authToken.isNotBlank()) setRequestProperty("X-LanBeam-Token", authToken)
+            }
+            val code = conn.responseCode
+            if (code in 200..299) {
+                conn.inputStream.use { it.readBytes() }
+                true to "OK"
+            } else {
+                false to "HTTP $code"
+            }
+        } catch (e: Exception) {
+            false to (e.message ?: e.javaClass.simpleName)
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    fun discover(
+        ctx: Context,
+        lastKnownIp: String?,
+        lastKnownPort: Int = 8765,
+        remoteProfile: RemoteProfile? = null,
+        timeoutMs: Int = 1200
+    ): List<PeerPC> {
         val found = LinkedHashMap<String, PeerPC>()
+        val selfId = KnownDeviceStore.getSelfDeviceId(ctx)
 
-        // 1. Fast UDP IPv4 broadcast discovery (zero IPv6 / zero mDNS)
+        // Run Remote Auto-Sync (E2E Beacon) + HTTP probe in parallel with LAN UDP discovery!
+        val remoteResult = AtomicReference<PeerPC?>(null)
+        val remoteThread: Thread? = if (remoteProfile != null && remoteProfile.hasRemote) {
+            Thread {
+                var targetBase = remoteProfile.resolvedBaseUrl()
+                var targetProvider = remoteProfile.remoteProvider.ifBlank { "Cloudflare" }
+
+                // 1. If Auto-Sync is paired (deviceId + token), fetch latest E2E-encrypted Cloudflare Tunnel URL automatically!
+                if (remoteProfile.canAutoSync) {
+                    val beacon = RemoteBeacon.resolveLatest(remoteProfile.pairedDeviceId, remoteProfile.remoteToken)
+                    if (beacon != null && beacon.url.isNotBlank()) {
+                        targetBase = beacon.url.trimEnd('/')
+                        targetProvider = beacon.provider.ifBlank { "Cloudflare" }
+                        if (targetBase != remoteProfile.resolvedBaseUrl()) {
+                            KnownDeviceStore.saveRemoteProfile(
+                                ctx,
+                                remoteProfile.copy(
+                                    remoteHostOrUrl = targetBase,
+                                    remoteProvider = targetProvider
+                                )
+                            )
+                        }
+                    }
+                }
+
+                if (targetBase.isNotBlank()) {
+                    remoteResult.set(
+                        probeHttp(
+                            ctx = ctx,
+                            baseUrl = targetBase,
+                            authToken = remoteProfile.remoteToken,
+                            isRemote = true,
+                            provider = targetProvider
+                        )
+                    )
+                }
+            }.apply { start() }
+        } else null
+
+        // 1. Fast UDP IPv4 broadcast discovery (collects ALL PCs on LAN)
         var sock: DatagramSocket? = null
         try {
             sock = DatagramSocket()
             sock.broadcast = true
-            sock.soTimeout = 450
+            sock.soTimeout = 350
 
-            val reqBytes = DISCOVER_MAGIC.toByteArray(Charsets.UTF_8)
+            val reqBytes = "$DISCOVER_MAGIC $selfId".toByteArray(Charsets.UTF_8)
             val targets = LinkedHashSet<InetAddress>()
             targets.add(InetAddress.getByName("255.255.255.255"))
 
-            // Also send to subnet broadcast(s) of active IPv4 interfaces
             try {
                 val ifaces = NetworkInterface.getNetworkInterfaces()
                 while (ifaces != null && ifaces.hasMoreElements()) {
@@ -48,18 +308,17 @@ object LanDiscovery {
                     if (!ni.isUp || ni.isLoopback) continue
                     for (ia in ni.interfaceAddresses) {
                         val bcast = ia.broadcast
-                        if (bcast is Inet4Address) {
-                            targets.add(bcast)
-                        }
+                        if (bcast is Inet4Address) targets.add(bcast)
                     }
                 }
             } catch (_: Exception) {}
 
-            // Unicast UDP probe to last known IP as well
             if (!lastKnownIp.isNullOrBlank()) {
-                try {
-                    targets.add(InetAddress.getByName(lastKnownIp))
-                } catch (_: Exception) {}
+                try { targets.add(InetAddress.getByName(lastKnownIp)) } catch (_: Exception) {}
+            }
+            val remLan = remoteProfile?.pairedLanIp
+            if (!remLan.isNullOrBlank()) {
+                try { targets.add(InetAddress.getByName(remLan)) } catch (_: Exception) {}
             }
 
             for (addr in targets) {
@@ -69,7 +328,7 @@ object LanDiscovery {
             }
 
             val deadline = System.currentTimeMillis() + timeoutMs
-            val buf = ByteArray(2048)
+            val buf = ByteArray(4096)
             while (System.currentTimeMillis() < deadline) {
                 try {
                     val pkt = DatagramPacket(buf, buf.size)
@@ -77,21 +336,34 @@ object LanDiscovery {
                     val txt = String(pkt.data, 0, pkt.length, Charsets.UTF_8).trim()
                     val obj = JSONObject(txt)
                     if (obj.optString("type") == "LANBEAM_OFFER_V1") {
-                        val ip = obj.optString("ip").ifBlank { pkt.address.hostAddress ?: "" }
+                        val devId = obj.optString("deviceId", "")
+                        if (devId.isNotBlank() && devId == selfId) continue
+                        val devType = obj.optString("deviceType", "windows")
                         val port = obj.optInt("port", 8765)
+                        if (devType == "android" && port <= 0) continue
+
+                        val ip = obj.optString("ip").ifBlank { pkt.address.hostAddress ?: "" }
                         if (ip.isNotBlank()) {
-                            found["$ip:$port"] = PeerPC(
+                            val key = devId.ifBlank { "$ip:$port" }
+                            val isNew = !KnownDeviceStore.isKnown(ctx, key)
+                            found[key] = PeerPC(
+                                deviceId = key,
+                                deviceType = devType,
+                                version = obj.optString("version", ""),
                                 name = obj.optString("name", "PC"),
                                 ip = ip,
                                 port = port,
                                 destDir = obj.optString("destDir", ""),
                                 freeBytes = obj.optLong("freeBytes", 0L),
-                                fileSystem = obj.optString("fileSystem", "")
+                                fileSystem = obj.optString("fileSystem", ""),
+                                isNew = isNew,
+                                isRemote = false,
+                                remoteProvider = obj.optString("remoteProvider", "")
                             )
                         }
                     }
                 } catch (_: Exception) {
-                    if (found.isNotEmpty()) break
+                    // Timeout tick; continue until deadline so multiple PCs can reply
                 }
             }
         } catch (e: Exception) {
@@ -100,41 +372,171 @@ object LanDiscovery {
             try { sock?.close() } catch (_: Exception) {}
         }
 
-        // 2. Fallback HTTP IPv4 direct probe to last known IP if UDP broadcast was filtered by router
+        // 2. Fallback HTTP IPv4 direct probe to last known LAN IP (short 1.2s timeout) if UDP was filtered
         if (found.isEmpty() && !lastKnownIp.isNullOrBlank()) {
-            probeHttp(lastKnownIp, lastKnownPort)?.let {
-                found["${it.ip}:${it.port}"] = it
+            probeHttp(ctx, "http://$lastKnownIp:$lastKnownPort", authToken = "", isRemote = false, provider = "", timeoutMs = 1200)?.let {
+                found[it.stableKey] = it
             }
         }
 
-        return found.values.toList()
+        // 2b. Whenever we find a PC on LAN, silently Auto-Pair (deviceId + remoteToken) so outside-home Auto-Sync needs zero link pasting!
+        val firstLan = found.values.firstOrNull { !it.isRemote }
+        if (firstLan != null) {
+            autoPairFromLan(ctx, firstLan.ip, firstLan.port)
+        }
+
+        // 3. Collect parallel Remote probe result (only wait full timeout if LAN didn't already find the same PC)
+        if (remoteThread != null) {
+            val waitMs = if (found.isEmpty()) 5500L else 600L
+            try { remoteThread.join(waitMs) } catch (_: InterruptedException) {}
+            remoteResult.get()?.let { remotePeer ->
+                if (!found.containsKey(remotePeer.stableKey)) {
+                    found[remotePeer.stableKey] = remotePeer
+                }
+            }
+        }
+
+        return found.values.sortedWith(
+            compareBy<PeerPC> { it.isRemote }.thenBy { it.name.lowercase() }
+        )
     }
 
-    fun probeHttp(ip: String, port: Int): PeerPC? {
+    fun probeHttp(
+        ctx: Context,
+        baseUrl: String,
+        authToken: String = "",
+        isRemote: Boolean = false,
+        provider: String = "",
+        timeoutMs: Int = if (isRemote) 4500 else 1200
+    ): PeerPC? {
         var conn: HttpURLConnection? = null
         return try {
-            val url = URL("http://$ip:$port/api/info")
+            val cleanBase = baseUrl.trimEnd('/')
+            val url = URL("$cleanBase/api/info")
             conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 1500
-                readTimeout = 2000
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                if (authToken.isNotBlank()) {
+                    setRequestProperty("X-LanBeam-Token", authToken)
+                }
             }
             if (conn.responseCode != 200) return null
             val body = conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
             val obj = JSONObject(body)
+            val uri = Uri.parse(cleanBase)
+            val host = uri.host ?: obj.optString("ip", "")
+            val port = if (uri.port > 0) uri.port else obj.optInt("port", 8765)
+            val devId = obj.optString("deviceId", "").ifBlank { "$host:$port" }
             PeerPC(
+                deviceId = devId,
+                deviceType = obj.optString("deviceType", "windows"),
+                version = obj.optString("version", ""),
                 name = obj.optString("deviceName", "PC"),
-                ip = ip,
+                ip = host,
                 port = port,
                 destDir = obj.optString("destDir", ""),
                 freeBytes = obj.optLong("destFreeBytes", 0L),
-                fileSystem = obj.optString("destFs", "")
+                fileSystem = obj.optString("destFs", ""),
+                isNew = !KnownDeviceStore.isKnown(ctx, devId),
+                isRemote = isRemote,
+                remoteProvider = provider,
+                baseUrlOverride = cleanBase,
+                authToken = authToken
             )
         } catch (e: Exception) {
-            Log.w(TAG, "HTTP probe $ip:$port failed: ${e.message}")
+            Log.w(TAG, "HTTP probe $baseUrl failed: ${e.message}")
             null
         } finally {
             conn?.disconnect()
         }
+    }
+
+    fun localIPv4Address(): String {
+        try {
+            val ifaces = NetworkInterface.getNetworkInterfaces()
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                val ni = ifaces.nextElement()
+                if (!ni.isUp || ni.isLoopback) continue
+                for (ia in ni.interfaceAddresses) {
+                    val addr = ia.address
+                    if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
+                        return addr.hostAddress ?: continue
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+        return ""
+    }
+}
+
+/**
+ * Lightweight UDP responder active while MainActivity is visible so desktop PCs can discover
+ * this Android phone and display it as a LocalSend-style icon card.
+ */
+object AndroidDiscoveryResponder {
+    private const val TAG = "LanBeamResponder"
+    private const val DISCOVERY_PORT = 47891
+    private const val DISCOVER_MAGIC = "LANBEAM_DISCOVER_V1"
+
+    private val running = AtomicBoolean(false)
+    @Volatile
+    private var socket: DatagramSocket? = null
+    @Volatile
+    private var thread: Thread? = null
+
+    fun start(ctx: Context) {
+        if (!running.compareAndSet(false, true)) return
+        val appCtx = ctx.applicationContext
+        val selfId = KnownDeviceStore.getSelfDeviceId(appCtx)
+        val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android Phone" }
+
+        thread = Thread {
+            try {
+                val sock = DatagramSocket(DISCOVERY_PORT)
+                sock.reuseAddress = true
+                sock.broadcast = true
+                socket = sock
+                val buf = ByteArray(1024)
+                while (running.get()) {
+                    val pkt = DatagramPacket(buf, buf.size)
+                    sock.receive(pkt)
+                    val msg = String(pkt.data, 0, pkt.length, Charsets.UTF_8).trim()
+                    if (!msg.startsWith(DISCOVER_MAGIC)) continue
+                    if (msg.contains(selfId)) continue
+
+                    val offer = JSONObject().apply {
+                        put("type", "LANBEAM_OFFER_V1")
+                        put("deviceId", selfId)
+                        put("deviceType", "android")
+                        put("version", LanDiscovery.APP_VERSION)
+                        put("name", deviceName)
+                        put("ip", LanDiscovery.localIPv4Address())
+                        put("port", 0)
+                        put("destDir", "Download/LanBeam")
+                    }.toString().toByteArray(Charsets.UTF_8)
+
+                    sock.send(DatagramPacket(offer, offer.size, pkt.address, pkt.port))
+                }
+            } catch (e: Exception) {
+                if (running.get()) Log.w(TAG, "UDP responder stopped: ${e.message}")
+            } finally {
+                running.set(false)
+                try { socket?.close() } catch (_: Exception) {}
+                socket = null
+            }
+        }.apply {
+            name = "LanBeamUdpResponder"
+            isDaemon = true
+            start()
+        }
+    }
+
+    fun stop() {
+        running.set(false)
+        try { socket?.close() } catch (_: Exception) {}
+        socket = null
+        thread?.interrupt()
+        thread = null
     }
 }

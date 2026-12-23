@@ -76,6 +76,28 @@ func VolumeInfo(path string) (label string, fsName string) {
 	return syscall.UTF16ToString(volBuf), syscall.UTF16ToString(fsBuf)
 }
 
+// IsExternalOrExFAT returns true when path resides on exFAT, FAT32, FAT, or a Removable USB drive.
+// On exFAT/USB HDD volumes, concurrent out-of-order random WriteAt causes zero-fill write amplification
+// and heavy HDD seek/power spikes that can reset the USB volume and set the Dirty bit.
+func IsExternalOrExFAT(path string) (bool, string) {
+	_, fsName := VolumeInfo(path)
+	lowFS := strings.ToLower(strings.TrimSpace(fsName))
+	if lowFS == "exfat" || lowFS == "fat32" || lowFS == "fat" {
+		return true, fsName
+	}
+	abs, err := filepath.Abs(path)
+	if err == nil {
+		root := filepath.VolumeName(abs) + `\`
+		if ptr, err := syscall.UTF16PtrFromString(root); err == nil {
+			dt, _, _ := procGetDriveTypeW.Call(uintptr(unsafe.Pointer(ptr)))
+			if dt == 2 { // DRIVE_REMOVABLE
+				return true, "Removable"
+			}
+		}
+	}
+	return false, fsName
+}
+
 func ListDrives() []DriveInfo {
 	mask, _, _ := procGetLogicalDrives.Call()
 	var drives []DriveInfo

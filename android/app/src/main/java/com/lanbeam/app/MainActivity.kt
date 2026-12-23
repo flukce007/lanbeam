@@ -3,6 +3,7 @@ package com.lanbeam.app
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -12,6 +13,7 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
@@ -24,6 +26,7 @@ import android.view.WindowInsets
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -33,6 +36,7 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.ArrayDeque
+import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : Activity() {
     companion object {
@@ -61,12 +65,16 @@ class MainActivity : Activity() {
     private var scannedFolderTotalBytes: Long = 0L
     private var scannedFolderFileCount: Int = 0
     private var selectedPeer: PeerPC? = null
+    private var discoveredPeers: List<PeerPC> = emptyList()
+    private var remoteProfile: RemoteProfile = RemoteProfile()
+    private val discoveryGen = AtomicInteger(0)
     private var previewScanThread: Thread? = null
     private var deleteFilter: DeleteFilter = DeleteFilter()
     private var lastTransferState: TransferState = TransferState()
 
     private lateinit var trashShortcutBtn: Button
     private lateinit var allFilesPermBtn: Button
+    private lateinit var bgPowerPermBtn: Button
     private lateinit var filesSummaryTv: TextView
     private lateinit var skipExistingCb: CheckBox
     private lateinit var deleteAfterSendCb: CheckBox
@@ -74,6 +82,8 @@ class MainActivity : Activity() {
     private lateinit var filterSummaryTv: TextView
     private lateinit var peerStatusTv: TextView
     private lateinit var peerDestTv: TextView
+    private lateinit var peersIconContainer: LinearLayout
+    private lateinit var remoteBadgeTv: TextView
     private lateinit var ipInput: EditText
     private lateinit var portInput: EditText
     private lateinit var sendBtn: Button
@@ -94,6 +104,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         deleteFilter = DeleteFilter.load(this)
+        remoteProfile = KnownDeviceStore.loadRemoteProfile(this)
         buildUI()
         requestNotifPermIfNeeded()
         loadSavedEndpoint()
@@ -111,18 +122,22 @@ class MainActivity : Activity() {
         if (intent != null) {
             setIntent(intent)
             handleIncomingIntent(intent)
-            runDiscovery()
+            if (!TransferStateBus.current.active) {
+                runDiscovery()
+            }
         }
     }
 
     override fun onStart() {
         super.onStart()
         TransferStateBus.addListener(stateListener)
+        AndroidDiscoveryResponder.start(this)
     }
 
     override fun onStop() {
         super.onStop()
         TransferStateBus.removeListener(stateListener)
+        AndroidDiscoveryResponder.stop()
     }
 
     private fun requestNotifPermIfNeeded() {
@@ -146,6 +161,26 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun isIgnoringBatteryOptimizations(): Boolean {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
+        return pm.isIgnoringBatteryOptimizations(packageName)
+    }
+
+    private fun requestBackgroundPowerPermission() {
+        try {
+            val i = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            startActivity(i)
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = Uri.parse("package:$packageName")
+                })
+            } catch (_: Exception) {}
+        }
+    }
+
     private fun refreshTopShortcuts() {
         val hasAll = TrashManager.hasAllFilesAccess()
         if (hasAll) {
@@ -155,12 +190,20 @@ class MainActivity : Activity() {
             } else {
                 "🗑️ ถังขยะ (ว่าง)"
             }
-            allFilesPermBtn.text = "✓ All Files พร้อม"
+            allFilesPermBtn.text = "✓ All Files"
             allFilesPermBtn.background = roundedBg("#14532D", "#22C55E", 10)
         } else {
             trashShortcutBtn.text = "🗑️ ถังขยะ"
-            allFilesPermBtn.text = "🔓 เปิดสิทธิ์ All Files"
+            allFilesPermBtn.text = "🔓 All Files"
             allFilesPermBtn.background = roundedBg("#78350F", "#F59E0B", 10)
+        }
+
+        if (isIgnoringBatteryOptimizations()) {
+            bgPowerPermBtn.text = "✓ พื้นหลังพร้อม"
+            bgPowerPermBtn.background = roundedBg("#14532D", "#22C55E", 10)
+        } else {
+            bgPowerPermBtn.text = "🔋 เปิดส่งพื้นหลัง"
+            bgPowerPermBtn.background = roundedBg("#78350F", "#F59E0B", 10)
         }
     }
 
@@ -218,19 +261,19 @@ class MainActivity : Activity() {
 
         // Header
         root.addView(TextView(this).apply {
-            text = "⚡ LanBeam"
+            text = "⚡ LanBeam v${LanDiscovery.APP_VERSION}"
             setTextColor(Color.parseColor("#E8EEFC"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
             typeface = Typeface.DEFAULT_BOLD
         })
         root.addView(TextView(this).apply {
-            text = "IPv4-Only • SHA-256 Verified • Safe Move-to-Trash + Filter"
+            text = "Parallel 4x • LocalSend Discovery • Auto-Sync Remote • SHA-256"
             setTextColor(Color.parseColor("#86EFAC"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setPadding(0, dp(2), 0, dp(10))
         })
 
-        // Top quick bar: Trash shortcut + All Files permission status
+        // Top quick bar: Trash shortcut + All Files permission + Background Power permission
         val quickRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
@@ -239,29 +282,71 @@ class MainActivity : Activity() {
             ).apply { bottomMargin = dp(14) }
         }
         trashShortcutBtn = makeButton("🗑️ ถังขยะ", "#1E293B").apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.15f).apply {
-                marginEnd = dp(8)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.05f).apply {
+                marginEnd = dp(6)
             }
             setOnClickListener { startActivity(Intent(this@MainActivity, TrashActivity::class.java)) }
         }
-        allFilesPermBtn = makeButton("🔓 เปิดสิทธิ์ All Files", "#78350F").apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        allFilesPermBtn = makeButton("🔓 All Files", "#78350F").apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.9f).apply {
+                marginEnd = dp(6)
+            }
             setOnClickListener { openAllFilesPermissionSettings() }
+        }
+        bgPowerPermBtn = makeButton("🔋 เปิดส่งพื้นหลัง", "#78350F").apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.05f)
+            setOnClickListener {
+                if (!isIgnoringBatteryOptimizations()) {
+                    requestBackgroundPowerPermission()
+                } else {
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("✓ โหมดส่งพื้นหลังเปิดแล้ว")
+                        .setMessage("LanBeam ได้รับสิทธิ์ไม่จำกัดแบตเตอรี่แล้ว หากยังพบว่า OriginOS/vivo พักแอปเมื่อพับหน้าจอ สามารถแตะ \"ตั้งค่าแอป\" เพื่อเปิด \"อนุญาตใช้พลังงานพื้นหลังสูง\" เพิ่มเติมได้ครับ")
+                        .setPositiveButton("ตั้งค่าแอป") { _, _ ->
+                            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                data = Uri.parse("package:$packageName")
+                            })
+                        }
+                        .setNegativeButton("ปิด", null)
+                        .show()
+                }
+            }
         }
         quickRow.addView(trashShortcutBtn)
         quickRow.addView(allFilesPermBtn)
+        quickRow.addView(bgPowerPermBtn)
         root.addView(quickRow)
 
-        // Card 1: Target PC
+        // Card 1: Target PC (LocalSend-Style Nearby Devices + EasyTier Remote)
         val pcCard = makeCard()
-        pcCard.addView(TextView(this).apply {
-            text = "🖥️ เครื่อง PC ปลายทาง (IPv4)"
+        val pcTitleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        pcTitleRow.addView(TextView(this).apply {
+            text = "📡 อุปกรณ์ใกล้เคียง & Remote"
             setTextColor(Color.parseColor("#E8EEFC"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         })
+        remoteBadgeTv = TextView(this).apply {
+            text = when {
+                remoteProfile.canAutoSync -> "✨ Auto-Sync"
+                remoteProfile.hasRemote -> "🌐 ${remoteProfile.remoteProvider}"
+                else -> "LAN"
+            }
+            setTextColor(Color.parseColor(if (remoteProfile.canAutoSync) "#86EFAC" else "#93C5FD"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.DEFAULT_BOLD
+            background = roundedBg(if (remoteProfile.canAutoSync) "#14532D" else "#1E293B", if (remoteProfile.canAutoSync) "#22C55E" else "#3B82F6", 99)
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+        }
+        pcTitleRow.addView(remoteBadgeTv)
+        pcCard.addView(pcTitleRow)
+
         peerStatusTv = TextView(this).apply {
-            text = "กำลังค้นหา PC บน Wi-Fi..."
+            text = "กำลังค้นหา PC บน Wi-Fi และ EasyTier..."
             setTextColor(Color.parseColor("#93C5FD"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setPadding(0, dp(6), 0, dp(2))
@@ -272,16 +357,30 @@ class MainActivity : Activity() {
             text = ""
             setTextColor(Color.parseColor("#93A4C9"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(0, 0, 0, dp(10))
+            setPadding(0, 0, 0, dp(8))
         }
         pcCard.addView(peerDestTv)
+
+        // LocalSend-style horizontal icon cards for discovered PCs (New vs Known vs Remote)
+        val peersScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        }
+        peersIconContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        peersScroll.addView(peersIconContainer)
+        pcCard.addView(peersScroll)
 
         val ipRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
         ipInput = EditText(this).apply {
-            hint = "IP เช่น 192.168.1.100"
+            hint = "IP หรือ https://... (เช่น 192.168.1.100)"
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#64748B"))
             background = roundedBg("#0A0F1F", "#253358", 8)
@@ -312,21 +411,29 @@ class MainActivity : Activity() {
         }
         val scanBtn = makeButton("🔍 ค้นหา PC", "#1E293B").apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(8)
+                marginEnd = dp(6)
             }
             setOnClickListener { runDiscovery() }
         }
-        val openWebBtn = makeButton("🌐 เปิดเว็บ PC", "#1E293B").apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        val remoteBtn = makeButton("🌐 Remote", "#0F766E").apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6)
+            }
+            setOnClickListener { showRemoteSetupDialog() }
+        }
+        val openWebBtn = makeButton("เว็บ PC", "#1E293B").apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.85f)
             setOnClickListener {
-                val ip = ipInput.text.toString().trim()
-                val port = portInput.text.toString().trim().toIntOrNull() ?: 8765
-                if (ip.isNotBlank()) {
-                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("http://$ip:$port")))
+                val base = resolveCurrentBaseUrl()
+                val tok = resolveCurrentAuthToken()
+                if (base.isNotBlank()) {
+                    val u = if (tok.isNotBlank()) "$base/?token=${Uri.encode(tok)}" else base
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u)))
                 }
             }
         }
         pcBtnRow.addView(scanBtn)
+        pcBtnRow.addView(remoteBtn)
         pcBtnRow.addView(openWebBtn)
         pcCard.addView(pcBtnRow)
         root.addView(pcCard)
@@ -631,27 +738,277 @@ class MainActivity : Activity() {
             .apply()
     }
 
+    private fun resolveCurrentBaseUrl(): String {
+        val raw = ipInput.text.toString().trim().trimEnd('/')
+        if (raw.isBlank()) return ""
+        if (raw.startsWith("http://", true) || raw.startsWith("https://", true)) return raw
+        val port = portInput.text.toString().trim().toIntOrNull() ?: 8765
+        return "http://$raw:$port"
+    }
+
+    private fun resolveCurrentAuthToken(): String {
+        val peerTok = selectedPeer?.authToken.orEmpty()
+        if (peerTok.isNotBlank()) return peerTok
+        return remoteProfile.remoteToken
+    }
+
+    private fun showRemoteSetupDialog() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(12), dp(18), dp(6))
+        }
+        fun addField(label: String, initial: String, hint: String, numeric: Boolean = false): EditText {
+            box.addView(TextView(this).apply {
+                text = label
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setPadding(0, dp(6), 0, dp(2))
+            })
+            val et = EditText(this).apply {
+                setText(initial)
+                this.hint = hint
+                if (numeric) inputType = InputType.TYPE_CLASS_NUMBER
+            }
+            box.addView(et)
+            return et
+        }
+
+        val pairEt = addField(
+            "วางลิงก์จับคู่จากแท็บ Remote บน PC (Cloudflare Tunnel / VPN — กรอกให้อัตโนมัติ):",
+            "",
+            "https://xxxx.trycloudflare.com/?token=LB-..."
+        )
+        val pasteBtn = makeButton("📋 วางลิงก์จาก Clipboard อัตโนมัติ", "#2563EB").apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(4); bottomMargin = dp(6) }
+        }
+        box.addView(pasteBtn)
+
+        val hostEt = addField(
+            "หรือกรอก Remote HTTPS URL / VPN IP เอง:",
+            remoteProfile.remoteHostOrUrl,
+            "เช่น https://xxxx.trycloudflare.com"
+        )
+        val portEt = addField(
+            "Port (ถ้าเป็น https:// ไม่ต้องแก้):",
+            remoteProfile.remotePort.toString(),
+            "8765",
+            numeric = true
+        )
+        val tokenEt = addField(
+            "Remote Token (จาก PC):",
+            remoteProfile.remoteToken,
+            "เช่น LB-A1B2C3D4E5F6"
+        )
+
+        pasteBtn.setOnClickListener {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val clipText = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim().orEmpty()
+            if (clipText.isBlank()) {
+                Toast.makeText(this, "Clipboard ว่างอยู่ครับ", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            pairEt.setText(clipText)
+            val parsed = KnownDeviceStore.parsePairingLink(clipText)
+            if (parsed != null) {
+                hostEt.setText(parsed.remoteHostOrUrl)
+                portEt.setText(parsed.remotePort.toString())
+                if (parsed.remoteToken.isNotBlank()) tokenEt.setText(parsed.remoteToken)
+                Toast.makeText(this, "ดึงค่า ${parsed.remoteProvider} + Token สำเร็จ ✓", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "วางข้อความแล้ว (ไม่พบรูปแบบลิงก์จับคู่)", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("🌐 ตั้งค่า Remote นอกบ้าน (Cloudflare / VPN)")
+            .setView(box)
+            .setPositiveButton("บันทึก & ค้นหาเลย") { _, _ ->
+                val pasted = pairEt.text.toString().trim()
+                val parsed = if (pasted.isNotBlank()) KnownDeviceStore.parsePairingLink(pasted) else null
+                val nextProfile = parsed ?: RemoteProfile(
+                    remoteHostOrUrl = hostEt.text.toString().trim(),
+                    remotePort = portEt.text.toString().trim().toIntOrNull() ?: 8765,
+                    remoteToken = tokenEt.text.toString().trim(),
+                    remoteProvider = "EasyTier",
+                    pairedLanIp = ipInput.text.toString().trim()
+                )
+                remoteProfile = nextProfile
+                KnownDeviceStore.saveRemoteProfile(this, nextProfile)
+                if (nextProfile.pairedLanIp.isNotBlank() && ipInput.text.isNullOrBlank()) {
+                    ipInput.setText(nextProfile.pairedLanIp)
+                    portInput.setText(nextProfile.remotePort.toString())
+                }
+                remoteBadgeTv.text = if (nextProfile.hasRemote) "🌐 ${nextProfile.remoteProvider}" else "LAN"
+                Toast.makeText(this, "บันทึกการตั้งค่า Remote แล้ว — กำลังเชื่อมต่อ...", Toast.LENGTH_SHORT).show()
+                runDiscovery()
+            }
+            .setNeutralButton("ล้างค่า Remote") { _, _ ->
+                remoteProfile = RemoteProfile()
+                KnownDeviceStore.saveRemoteProfile(this, remoteProfile)
+                remoteBadgeTv.text = "LAN"
+                runDiscovery()
+            }
+            .setNegativeButton("ยกเลิก", null)
+            .show()
+    }
+
+    private fun renderDiscoveredPeerIcons(peers: List<PeerPC>) {
+        peersIconContainer.removeAllViews()
+        if (peers.isEmpty()) return
+
+        for (p in peers) {
+            val isSelected = selectedPeer?.stableKey == p.stableKey && selectedPeer?.isRemote == p.isRemote
+            val stroke = when {
+                isSelected -> "#38BDF8"
+                p.isNew -> "#F59E0B"
+                p.isRemote -> "#14B8A6"
+                else -> "#253358"
+            }
+            val bgFill = when {
+                isSelected -> "#172554"
+                p.isNew -> "#231B12"
+                else -> "#0A0F1F"
+            }
+
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                background = roundedBg(bgFill, stroke, 14)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                layoutParams = LinearLayout.LayoutParams(dp(134), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(10)
+                }
+                setOnClickListener { selectPeer(p, markKnownNow = true) }
+            }
+
+            // Badge: NEW / EasyTier / Known
+            val badgeText = when {
+                p.isRemote -> "🌐 ${p.remoteProvider.ifBlank { "EasyTier" }}"
+                p.isNew -> "✨ เครื่องใหม่"
+                else -> "✓ รู้จักแล้ว"
+            }
+            val badgeBg = when {
+                p.isRemote -> "#0F766E"
+                p.isNew -> "#B45309"
+                else -> "#14532D"
+            }
+            card.addView(TextView(this).apply {
+                text = badgeText
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                typeface = Typeface.DEFAULT_BOLD
+                background = roundedBg(badgeBg, null, 99)
+                setPadding(dp(7), dp(2), dp(7), dp(2))
+            })
+
+            // LocalSend-style large icon circle
+            val avatarBg = if (p.isRemote) "#0EA5E9" else "#2563EB"
+            card.addView(TextView(this).apply {
+                text = if (p.isRemote) "🌐" else "💻"
+                gravity = Gravity.CENTER
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 26f)
+                background = roundedBg(avatarBg, null, 18)
+                layoutParams = LinearLayout.LayoutParams(dp(54), dp(54)).apply {
+                    topMargin = dp(8)
+                    bottomMargin = dp(6)
+                }
+            })
+
+            card.addView(TextView(this).apply {
+                text = p.name
+                maxLines = 1
+                setTextColor(Color.parseColor("#E8EEFC"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+            })
+
+            card.addView(TextView(this).apply {
+                text = p.ip
+                maxLines = 1
+                setTextColor(Color.parseColor("#93A4C9"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                gravity = Gravity.CENTER
+            })
+
+            val freeGb = p.freeBytes.toDouble() / (1024.0 * 1024.0 * 1024.0)
+            card.addView(TextView(this).apply {
+                text = if (p.freeBytes > 0) String.format("ว่าง %.0f GB", freeGb) else p.fileSystem
+                maxLines = 1
+                setTextColor(Color.parseColor("#86EFAC"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                gravity = Gravity.CENTER
+            })
+
+            peersIconContainer.addView(card)
+        }
+    }
+
+    private fun selectPeer(p: PeerPC, markKnownNow: Boolean) {
+        val updated = if (markKnownNow && p.isNew) {
+            KnownDeviceStore.markKnown(this, p.stableKey)
+            p.copy(isNew = false)
+        } else {
+            p
+        }
+        selectedPeer = updated
+        discoveredPeers = discoveredPeers.map {
+            if (it.stableKey == updated.stableKey && it.isRemote == updated.isRemote) updated else it
+        }
+        if (updated.baseUrlOverride.startsWith("https://", true)) {
+            ipInput.setText(updated.baseUrlOverride)
+        } else {
+            ipInput.setText(updated.ip)
+            portInput.setText(updated.port.toString())
+        }
+        if (!updated.isRemote) {
+            saveEndpoint(updated.ip, updated.port)
+        }
+        val modeTag = if (updated.isRemote) "🌐 Remote (${updated.remoteProvider.ifBlank { "EasyTier" }})" else "📶 LAN"
+        peerStatusTv.text = "✓ เชื่อมต่อ ${updated.name} [$modeTag]"
+        peerStatusTv.setTextColor(Color.parseColor("#86EFAC"))
+        val freeGb = updated.freeBytes.toDouble() / (1024.0 * 1024.0 * 1024.0)
+        peerDestTv.text = String.format("ปลายทาง: %s [%s • ว่าง %.1f GB]", updated.destDir, updated.fileSystem, freeGb)
+        renderDiscoveredPeerIcons(discoveredPeers)
+        fetchPcOutbox()
+    }
+
     private fun runDiscovery() {
-        peerStatusTv.text = "กำลังค้นหา PC บน Wi-Fi (UDP IPv4)..."
-        val savedIp = ipInput.text.toString().trim().ifBlank { null }
+        val gen = discoveryGen.incrementAndGet()
+        peerStatusTv.text = "กำลังสแกนหา PC บน Wi-Fi และ EasyTier Remote..."
+        peerStatusTv.setTextColor(Color.parseColor("#93C5FD"))
+        val savedIp = ipInput.text.toString().trim().takeIf { it.isNotBlank() && !it.startsWith("http") }
         val savedPort = portInput.text.toString().trim().toIntOrNull() ?: 8765
+        remoteProfile = KnownDeviceStore.loadRemoteProfile(this)
 
         Thread {
-            val peers = LanDiscovery.discover(savedIp, savedPort)
+            val peers = LanDiscovery.discover(this, savedIp, savedPort, remoteProfile)
+            val refreshedProfile = KnownDeviceStore.loadRemoteProfile(this)
             runOnUiThread {
+                if (gen != discoveryGen.get()) return@runOnUiThread
+                remoteProfile = refreshedProfile
+                if (refreshedProfile.canAutoSync) {
+                    remoteBadgeTv.text = "✨ Auto-Sync"
+                    remoteBadgeTv.setTextColor(Color.parseColor("#86EFAC"))
+                    remoteBadgeTv.background = roundedBg("#14532D", "#22C55E", 99)
+                }
+                discoveredPeers = peers
                 if (peers.isNotEmpty()) {
-                    val p = peers.first()
-                    selectedPeer = p
-                    ipInput.setText(p.ip)
-                    portInput.setText(p.port.toString())
-                    saveEndpoint(p.ip, p.port)
-                    peerStatusTv.text = "✓ พบ ${p.name} (${p.ip}:${p.port})"
-                    peerStatusTv.setTextColor(Color.parseColor("#86EFAC"))
-                    val freeGb = p.freeBytes.toDouble() / (1024.0 * 1024.0 * 1024.0)
-                    peerDestTv.text = String.format("ปลายทาง: %s [%s • ว่าง %.1f GB]", p.destDir, p.fileSystem, freeGb)
-                    fetchPcOutbox()
+                    val newCnt = peers.count { it.isNew }
+                    val pick = peers.first()
+                    selectPeer(pick, markKnownNow = false)
+                    if (newCnt > 0) {
+                        peerStatusTv.text = "✓ พบ ${peers.size} เครื่อง (เครื่องใหม่ $newCnt ✨) — แตะไอคอนเพื่อเลือก"
+                    }
                 } else {
-                    peerStatusTv.text = "ยังไม่พบ PC อัตโนมัติ — เปิด lanbeam.exe บน PC หรือกรอก IP เอง"
+                    renderDiscoveredPeerIcons(emptyList())
+                    peerStatusTv.text = if (refreshedProfile.canAutoSync) {
+                        "ยังไม่พบ PC บน LAN และยังไม่เปิด Tunnel นอกบ้าน — กด \"🌐 เปิด Tunnel นอกบ้าน\" บน PC แล้วกดค้นหาอีกครั้ง"
+                    } else {
+                        "ยังไม่พบ PC (คนละวง Wi-Fi) — เปิดแอปตอนอยู่ Wi-Fi บ้าน 1 ครั้งเพื่อ Auto-Pair หรือแตะ \"🌐 Remote\""
+                    }
                     peerStatusTv.setTextColor(Color.parseColor("#FCD34D"))
                     peerDestTv.text = ""
                 }
@@ -660,16 +1017,17 @@ class MainActivity : Activity() {
     }
 
     private fun fetchPcOutbox() {
-        val ip = ipInput.text.toString().trim()
-        val port = portInput.text.toString().trim().toIntOrNull() ?: 8765
-        if (ip.isBlank()) return
+        val base = resolveCurrentBaseUrl()
+        val tok = resolveCurrentAuthToken()
+        if (base.isBlank()) return
         pcOutboxHintTv.text = "กำลังดึงรายการจาก PC..."
         Thread {
             try {
-                val conn = (URL("http://$ip:$port/api/outbox").openConnection() as HttpURLConnection).apply {
+                val conn = (URL("$base/api/outbox").openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
                     connectTimeout = 4000
                     readTimeout = 4000
+                    if (tok.isNotBlank()) setRequestProperty("X-LanBeam-Token", tok)
                 }
                 val text = try {
                     if (conn.responseCode != 200) throw Exception("HTTP ${conn.responseCode}")
@@ -698,7 +1056,7 @@ class MainActivity : Activity() {
                         )
                     }
                 }
-                runOnUiThread { renderPcOutbox(ip, port, list, delAfter) }
+                runOnUiThread { renderPcOutbox(base, tok, list, delAfter) }
             } catch (e: Exception) {
                 runOnUiThread {
                     pcOutboxHintTv.text = "โหลดรายการจาก PC ไม่ได้: ${e.message}"
@@ -708,7 +1066,7 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    private fun renderPcOutbox(ip: String, port: Int, list: List<PcOutboxItem>, delAfter: Boolean) {
+    private fun renderPcOutbox(baseUrl: String, authToken: String, list: List<PcOutboxItem>, delAfter: Boolean) {
         pcOutboxContainer.removeAllViews()
         if (list.isEmpty()) {
             pcOutboxHintTv.text = "ยังไม่มีไฟล์ในกล่องส่งออกบน PC — เพิ่มไฟล์ในแท็บ \"ส่งไปมือถือ\" บน PC แล้วกดรีเฟรช"
@@ -757,8 +1115,8 @@ class MainActivity : Activity() {
                 setOnClickListener {
                     val svc = Intent(this@MainActivity, TransferService::class.java).apply {
                         action = TransferService.ACTION_DOWNLOAD_OUTBOX
-                        putExtra(TransferService.EXTRA_HOST, ip)
-                        putExtra(TransferService.EXTRA_PORT, port)
+                        putExtra(TransferService.EXTRA_BASE_URL, baseUrl)
+                        putExtra(TransferService.EXTRA_AUTH_TOKEN, authToken)
                         putExtra(TransferService.EXTRA_OUTBOX_ID, item.id)
                         putExtra(TransferService.EXTRA_OUTBOX_NAME, item.name)
                         putExtra(TransferService.EXTRA_OUTBOX_SIZE, item.size)
@@ -1053,10 +1411,16 @@ class MainActivity : Activity() {
         deleteAfterSend: Boolean,
         allowPermanentFallback: Boolean
     ) {
+        // Mark selected peer as known when starting a transfer
+        selectedPeer?.let { KnownDeviceStore.markKnown(this, it.stableKey) }
+        val baseUrl = resolveCurrentBaseUrl()
+        val authToken = resolveCurrentAuthToken()
         val svcIntent = Intent(this, TransferService::class.java).apply {
             action = TransferService.ACTION_START
             putExtra(TransferService.EXTRA_HOST, ip)
             putExtra(TransferService.EXTRA_PORT, port)
+            putExtra(TransferService.EXTRA_BASE_URL, baseUrl)
+            putExtra(TransferService.EXTRA_AUTH_TOKEN, authToken)
             putExtra(TransferService.EXTRA_SKIP_EXISTING, skipExistingCb.isChecked)
             putExtra(TransferService.EXTRA_DELETE_AFTER_SEND, deleteAfterSend)
             putExtra(TransferService.EXTRA_ALLOW_PERMANENT_FALLBACK, allowPermanentFallback)

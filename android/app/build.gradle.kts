@@ -11,8 +11,8 @@ android {
         applicationId = "com.lanbeam.app"
         minSdk = 32
         targetSdk = 36
-        versionCode = 3
-        versionName = "1.1.1"
+        versionCode = 8
+        versionName = "1.4.1"
     }
 
     buildTypes {

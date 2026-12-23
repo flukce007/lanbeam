@@ -22,10 +22,29 @@ import (
 	"lanbeam/internal/outbox"
 	"lanbeam/internal/server"
 	"lanbeam/internal/transfer"
+	"lanbeam/internal/tunnel"
 )
 
+// tunedTCPListener optimizes accepted IPv4 sockets for high-throughput LAN & EasyTier WAN transfers.
+type tunedTCPListener struct {
+	*net.TCPListener
+}
+
+func (ln tunedTCPListener) Accept() (net.Conn, error) {
+	tc, err := ln.AcceptTCP()
+	if err != nil {
+		return nil, err
+	}
+	_ = tc.SetKeepAlive(true)
+	_ = tc.SetKeepAlivePeriod(30 * time.Second)
+	_ = tc.SetNoDelay(true)
+	_ = tc.SetReadBuffer(4 << 20)
+	_ = tc.SetWriteBuffer(4 << 20)
+	return tc, nil
+}
+
 func main() {
-	// Keep RAM bounded even when receiving 30+ GB files
+	// Keep RAM bounded even when receiving 30+ GB files with parallel streams
 	debug.SetMemoryLimit(256 << 20)
 
 	portFlag := flag.Int("port", 0, "HTTP IPv4 port (default 8765)")
@@ -50,6 +69,7 @@ func main() {
 
 	tm := transfer.NewManager(cfg.GetDestDir)
 	ob := outbox.NewStore()
+	tun := tunnel.NewManager(cfgDir)
 
 	nativeHooks := server.NativeHooks{
 		PickFolder: func() (string, error) {
@@ -60,30 +80,57 @@ func main() {
 		},
 	}
 
-	srv := server.New(cfg, tm, ob, nativeHooks)
+	srv := server.New(cfg, tm, ob, tun, nativeHooks)
 
 	port := cfg.GetPort()
 	// CRITICAL: Force IPv4-only listener (tcp4) to completely avoid IPv6 Neighbor Discovery stalls!
-	ln, err := net.Listen("tcp4", fmt.Sprintf("0.0.0.0:%d", port))
+	rawLn, err := net.Listen("tcp4", fmt.Sprintf("0.0.0.0:%d", port))
 	if err != nil {
 		log.Fatalf("Failed to bind IPv4 port %d: %v", port, err)
+	}
+	var ln net.Listener = rawLn
+	if tcpLn, ok := rawLn.(*net.TCPListener); ok {
+		ln = tunedTCPListener{TCPListener: tcpLn}
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Start IPv4 UDP discovery responder (port 47891) for Android Share Sheet app
+	// Keep E2E-encrypted beacon fresh while Quick Tunnel stays open
+	srv.StartBeaconLoop(ctx)
+
+	// Auto-start Cloudflare Quick Tunnel on launch if user enabled TunnelAutoStart
+	if cfg.GetRemoteSettings().TunnelAutoStart && tun.Status().Installed {
+		go func() {
+			if _, err := tun.Start(ctx, port); err != nil {
+				log.Printf("[warn] auto-start tunnel failed: %v", err)
+			}
+		}()
+	}
+
+	// Start IPv4 UDP discovery responder (port 47891) for Android & nearby PCs (LocalSend-style)
 	if err := netutil.StartUDPDiscovery(ctx, func() netutil.OfferPayload {
 		dest := cfg.GetDestDir()
 		freeB, _, _ := disk.FreeSpace(dest)
 		_, fsName := disk.VolumeInfo(dest)
+		remoteIP := ""
+		remoteProv := ""
+		if vpn, ok := netutil.PrimaryRemoteVPN(); ok {
+			remoteIP = vpn.IP
+			remoteProv = vpn.Provider
+		}
 		return netutil.OfferPayload{
-			Name:       cfg.GetDeviceName(),
-			IP:         netutil.PrimaryLANIPv4(),
-			Port:       port,
-			DestDir:    dest,
-			FreeBytes:  freeB,
-			FileSystem: fsName,
+			DeviceID:       cfg.GetDeviceID(),
+			DeviceType:     "windows",
+			Version:        config.AppVersion,
+			Name:           cfg.GetDeviceName(),
+			IP:             netutil.PrimaryLANIPv4(),
+			Port:           port,
+			DestDir:        dest,
+			FreeBytes:      freeB,
+			FileSystem:     fsName,
+			RemoteIP:       remoteIP,
+			RemoteProvider: remoteProv,
 		}
 	}); err != nil {
 		log.Printf("[warn] UDP discovery disabled: %v", err)
@@ -92,7 +139,7 @@ func main() {
 	httpSrv := &http.Server{
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 15 * time.Second,
-		IdleTimeout:       90 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	go func() {
@@ -103,6 +150,7 @@ func main() {
 
 	shutdown := func() {
 		cancel()
+		tun.Stop()
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer shutdownCancel()
 		_ = httpSrv.Shutdown(shutdownCtx)
@@ -111,7 +159,7 @@ func main() {
 
 	if *headless {
 		lanIP := netutil.PrimaryLANIPv4()
-		fmt.Printf("LanBeam headless listening on http://%s:%d -> %s\n", lanIP, port, cfg.GetDestDir())
+		fmt.Printf("LanBeam v%s headless listening on http://%s:%d -> %s\n", config.AppVersion, lanIP, port, cfg.GetDestDir())
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 		<-sigCh
@@ -121,10 +169,10 @@ func main() {
 
 	appURL := fmt.Sprintf("http://127.0.0.1:%d/?app=1", port)
 	err = desktop.RunWindow(desktop.WindowOptions{
-		Title:  "LanBeam",
+		Title:  fmt.Sprintf("LanBeam v%s", config.AppVersion),
 		URL:    appURL,
-		Width:  1020,
-		Height: 680,
+		Width:  1080,
+		Height: 720,
 		OnOpenDest: func() {
 			_ = exec.Command("explorer.exe", cfg.GetDestDir()).Start()
 		},
