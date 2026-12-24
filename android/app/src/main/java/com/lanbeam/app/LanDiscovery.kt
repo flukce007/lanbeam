@@ -163,7 +163,8 @@ object LanDiscovery {
     private const val TAG = "LanBeamDiscovery"
     private const val DISCOVERY_PORT = 47891
     private const val DISCOVER_MAGIC = "LANBEAM_DISCOVER_V1"
-    const val APP_VERSION = "1.4.1"
+    const val APP_VERSION = "1.4.3"
+    private val FALLBACK_LAN_PORTS = (8765..8775).toList()
 
     /**
      * Zero-Copy LAN Auto-Pair: when on the same home Wi-Fi as the PC, fetches /api/info once to silently
@@ -372,10 +373,37 @@ object LanDiscovery {
             try { sock?.close() } catch (_: Exception) {}
         }
 
-        // 2. Fallback HTTP IPv4 direct probe to last known LAN IP (short 1.2s timeout) if UDP was filtered
+        // 2. Fallback HTTP IPv4 direct probe to last known LAN IP if UDP was filtered.
+        // Try lastKnownPort first, then probe nearby fallback ports in parallel in case PC auto-switched ports (e.g. 8765 -> 8766).
         if (found.isEmpty() && !lastKnownIp.isNullOrBlank()) {
-            probeHttp(ctx, "http://$lastKnownIp:$lastKnownPort", authToken = "", isRemote = false, provider = "", timeoutMs = 1200)?.let {
-                found[it.stableKey] = it
+            val direct = probeHttp(ctx, "http://$lastKnownIp:$lastKnownPort", authToken = "", isRemote = false, provider = "", timeoutMs = 1200)
+            if (direct != null) {
+                found[direct.stableKey] = direct
+            } else {
+                val fallbackHit = AtomicReference<PeerPC?>(null)
+                val probeThreads = FALLBACK_LAN_PORTS
+                    .filter { it != lastKnownPort }
+                    .map { candidatePort ->
+                        Thread {
+                            if (fallbackHit.get() != null) return@Thread
+                            val hit = probeHttp(
+                                ctx = ctx,
+                                baseUrl = "http://$lastKnownIp:$candidatePort",
+                                authToken = "",
+                                isRemote = false,
+                                provider = "",
+                                timeoutMs = 900
+                            )
+                            if (hit != null) {
+                                fallbackHit.compareAndSet(null, hit)
+                            }
+                        }.apply { start() }
+                    }
+                for (t in probeThreads) {
+                    try { t.join(1000) } catch (_: InterruptedException) {}
+                    if (fallbackHit.get() != null) break
+                }
+                fallbackHit.get()?.let { found[it.stableKey] = it }
             }
         }
 
@@ -424,6 +452,7 @@ object LanDiscovery {
             if (conn.responseCode != 200) return null
             val body = conn.inputStream.bufferedReader(Charsets.UTF_8).readText()
             val obj = JSONObject(body)
+            if (!obj.has("deviceId") && !obj.has("destDir")) return null
             val uri = Uri.parse(cleanBase)
             val host = uri.host ?: obj.optString("ip", "")
             val port = if (uri.port > 0) uri.port else obj.optInt("port", 8765)

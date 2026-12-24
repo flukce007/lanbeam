@@ -82,11 +82,17 @@ func main() {
 
 	srv := server.New(cfg, tm, ob, tun, nativeHooks)
 
-	port := cfg.GetPort()
-	// CRITICAL: Force IPv4-only listener (tcp4) to completely avoid IPv6 Neighbor Discovery stalls!
-	rawLn, err := net.Listen("tcp4", fmt.Sprintf("0.0.0.0:%d", port))
+	preferredPort := cfg.GetPort()
+	// CRITICAL: Force exclusive IPv4-only listener (tcp4 + SO_EXCLUSIVEADDRUSE on Windows)
+	// so we never silently overlap with another process bound to 127.0.0.1:<port> (e.g. agy-mcp)
+	// and automatically fall back to the next free port if preferredPort is occupied.
+	rawLn, port, err := netutil.ListenExclusiveIPv4WithFallback(preferredPort, netutil.MaxPortFallbackAttempts)
 	if err != nil {
-		log.Fatalf("Failed to bind IPv4 port %d: %v", port, err)
+		log.Fatalf("Failed to bind IPv4 port starting at %d: %v", preferredPort, err)
+	}
+	if port != preferredPort {
+		log.Printf("[warn] port %d is already in use by another process; switched LanBeam to port %d", preferredPort, port)
+		cfg.SetRuntimePort(port)
 	}
 	var ln net.Listener = rawLn
 	if tcpLn, ok := rawLn.(*net.TCPListener); ok {

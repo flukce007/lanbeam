@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-const AppVersion = "1.4.2"
+const AppVersion = "1.4.3"
 
 type KnownDevice struct {
 	ID         string `json:"id"`
@@ -46,6 +46,7 @@ type Config struct {
 	path            string
 	DestDir         string
 	Port            int
+	configuredPort  int
 	DeviceName      string
 	DeviceID        string
 	RemoteEnabled   bool
@@ -147,6 +148,7 @@ func Load(configPath string, overridePort int, overrideDest string) *Config {
 		cfg.DestDir = overrideDest
 		overridden = true
 	}
+	cfg.configuredPort = cfg.Port
 
 	// Verify DestDir exists; fallback if external drive was unplugged
 	if st, err := os.Stat(cfg.DestDir); err != nil || !st.IsDir() {
@@ -180,6 +182,17 @@ func (c *Config) GetPort() int {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.Port
+}
+
+// SetRuntimePort updates the active listening port in memory (e.g. after automatic port fallback)
+// without overwriting the user's configured default port on disk.
+func (c *Config) SetRuntimePort(port int) {
+	if port <= 0 || port > 65535 {
+		return
+	}
+	c.mu.Lock()
+	c.Port = port
+	c.mu.Unlock()
 }
 
 func (c *Config) GetDeviceName() string {
@@ -308,9 +321,13 @@ func (c *Config) Save() error {
 	c.mu.RLock()
 	remEnabled := c.RemoteEnabled
 	tunAuto := c.TunnelAutoStart
+	savePort := c.configuredPort
+	if savePort <= 0 {
+		savePort = c.Port
+	}
 	dc := diskConfig{
 		DestDir:         c.DestDir,
-		Port:            c.Port,
+		Port:            savePort,
 		DeviceName:      c.DeviceName,
 		DeviceID:        c.DeviceID,
 		RemoteEnabled:   &remEnabled,
