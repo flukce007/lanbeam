@@ -278,15 +278,42 @@ object LanDiscovery {
                 }
 
                 if (targetBase.isNotBlank()) {
-                    remoteResult.set(
-                        probeHttp(
-                            ctx = ctx,
-                            baseUrl = targetBase,
-                            authToken = remoteProfile.remoteToken,
-                            isRemote = true,
-                            provider = targetProvider
-                        )
+                    var hit = probeHttp(
+                        ctx = ctx,
+                        baseUrl = targetBase,
+                        authToken = remoteProfile.remoteToken,
+                        isRemote = true,
+                        provider = targetProvider
                     )
+                    // If direct HTTP VPN/Tailscale endpoint failed (e.g. PC auto-switched port 8765 -> 8767),
+                    // probe fallback ports 8765..8775 in parallel and persist the new port once found.
+                    if (hit == null && targetBase.startsWith("http://", ignoreCase = true)) {
+                        val uri = try { Uri.parse(targetBase) } catch (_: Exception) { null }
+                        val host = uri?.host.orEmpty()
+                        val triedPort = if (uri != null && uri.port > 0) uri.port else remoteProfile.remotePort
+                        if (host.isNotBlank()) {
+                            hit = probeFallbackPorts(
+                                ctx = ctx,
+                                host = host,
+                                skipPort = triedPort,
+                                authToken = remoteProfile.remoteToken,
+                                isRemote = true,
+                                provider = targetProvider,
+                                timeoutMs = 1800
+                            )
+                            if (hit != null && hit.port != remoteProfile.remotePort) {
+                                KnownDeviceStore.saveRemoteProfile(
+                                    ctx,
+                                    remoteProfile.copy(
+                                        remoteHostOrUrl = host,
+                                        remotePort = hit.port,
+                                        remoteProvider = targetProvider
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    remoteResult.set(hit)
                 }
             }.apply { start() }
         } else null
@@ -380,30 +407,15 @@ object LanDiscovery {
             if (direct != null) {
                 found[direct.stableKey] = direct
             } else {
-                val fallbackHit = AtomicReference<PeerPC?>(null)
-                val probeThreads = FALLBACK_LAN_PORTS
-                    .filter { it != lastKnownPort }
-                    .map { candidatePort ->
-                        Thread {
-                            if (fallbackHit.get() != null) return@Thread
-                            val hit = probeHttp(
-                                ctx = ctx,
-                                baseUrl = "http://$lastKnownIp:$candidatePort",
-                                authToken = "",
-                                isRemote = false,
-                                provider = "",
-                                timeoutMs = 900
-                            )
-                            if (hit != null) {
-                                fallbackHit.compareAndSet(null, hit)
-                            }
-                        }.apply { start() }
-                    }
-                for (t in probeThreads) {
-                    try { t.join(1000) } catch (_: InterruptedException) {}
-                    if (fallbackHit.get() != null) break
-                }
-                fallbackHit.get()?.let { found[it.stableKey] = it }
+                probeFallbackPorts(
+                    ctx = ctx,
+                    host = lastKnownIp,
+                    skipPort = lastKnownPort,
+                    authToken = "",
+                    isRemote = false,
+                    provider = "",
+                    timeoutMs = 900
+                )?.let { found[it.stableKey] = it }
             }
         }
 
@@ -415,7 +427,7 @@ object LanDiscovery {
 
         // 3. Collect parallel Remote probe result (only wait full timeout if LAN didn't already find the same PC)
         if (remoteThread != null) {
-            val waitMs = if (found.isEmpty()) 5500L else 600L
+            val waitMs = if (found.isEmpty()) 6500L else 600L
             try { remoteThread.join(waitMs) } catch (_: InterruptedException) {}
             remoteResult.get()?.let { remotePeer ->
                 if (!found.containsKey(remotePeer.stableKey)) {
@@ -427,6 +439,42 @@ object LanDiscovery {
         return found.values.sortedWith(
             compareBy<PeerPC> { it.isRemote }.thenBy { it.name.lowercase() }
         )
+    }
+
+    private fun probeFallbackPorts(
+        ctx: Context,
+        host: String,
+        skipPort: Int,
+        authToken: String,
+        isRemote: Boolean,
+        provider: String,
+        timeoutMs: Int
+    ): PeerPC? {
+        val fallbackHit = AtomicReference<PeerPC?>(null)
+        val probeThreads = FALLBACK_LAN_PORTS
+            .filter { it != skipPort }
+            .map { candidatePort ->
+                Thread {
+                    if (fallbackHit.get() != null) return@Thread
+                    val hit = probeHttp(
+                        ctx = ctx,
+                        baseUrl = "http://$host:$candidatePort",
+                        authToken = authToken,
+                        isRemote = isRemote,
+                        provider = provider,
+                        timeoutMs = timeoutMs
+                    )
+                    if (hit != null) {
+                        fallbackHit.compareAndSet(null, hit)
+                    }
+                }.apply { start() }
+            }
+        val joinWait = (timeoutMs + 250).toLong()
+        for (t in probeThreads) {
+            try { t.join(joinWait) } catch (_: InterruptedException) {}
+            if (fallbackHit.get() != null) break
+        }
+        return fallbackHit.get()
     }
 
     fun probeHttp(
